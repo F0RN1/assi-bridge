@@ -1127,10 +1127,31 @@ $('srvclose').onclick = () => srvBox.classList.remove('on');
 $('srvrefresh').onclick = srvRender;
 
 const NAMES = { wake: 'Разбудить ноут (WOL)?', lock: 'Заблокировать ноут?', sleep: 'Усыпить ноут?', reboot: 'Перезагрузить ноут?', shutdown: 'Выключить ноут?', stopserver: 'Остановить сервер? Чат замолчит, пока не включишь его снова с телефона.' };
+async function wakeWait() {
+  for (let i = 0; i < 60; i++) {
+    await new Promise(r => setTimeout(r, 1500));
+    try {
+      const r = await fetch('/api/ping?_=' + Date.now(), { cache: 'no-store' });
+      if (!r.ok) continue;
+      const j = await r.json().catch(() => null);
+      if (j && j.ok) {
+        toast('Ноут проснулся');
+        setStat('ждёт', false);
+        if (navigator.vibrate) navigator.vibrate([20, 60, 20]);
+        return;
+      }
+    } catch (_) {}
+  }
+  toast('Ноут не проснулся — проверь Wake on Magic Packet в свойствах адаптера');
+  setStat('ждёт', false);
+}
+
 $('pw').onclick = () => { if (!token) return; $('sheet').classList.add('on'); };
 $('sheet').onclick = async (e) => {
   if (e.target === $('sheet')) { $('sheet').classList.remove('on'); return; }
-  const act = e.target.dataset.act;
+  const rowEl = e.target.closest ? e.target.closest('[data-act]') : null;
+  const act = rowEl ? rowEl.dataset.act : null;
+  logc('sheet: act=' + act);
   if (!act) return;
   $('sheet').classList.remove('on');
   if (act === 'srvinfo') { srvBox.classList.add('on'); srvRender(); return; }
@@ -1146,10 +1167,14 @@ $('sheet').onclick = async (e) => {
   }
   try {
     if (act === 'wake' && window.AssiNative && AssiNative.hasWol()) {
-      const info = await api('/api/wol-info').catch(() => null);
-      const ok = AssiNative.wake(info ? info.mac : '', info ? info.broadcasts : '');
-      setStat(ok ? 'сигнал пробуждения ушёл' : 'не смог отправить', false);
+      // MAC и адреса уже сохранены в приложении — сервер может спать, его не ждём
+      const ok = AssiNative.wake('', '');
+      if (!ok) { toast('Нет MAC ноута: сохранится, когда откроешь приложение при включённом ноуте'); return; }
+      toast('Сигнал пробуждения отправлен');
+      setStat('посылаю сигнал…', true);
       if (navigator.vibrate) navigator.vibrate(30);
+      api('/api/wol-info').then(i => { try { AssiNative.setWol(i.mac, i.broadcasts); } catch (_) {} }).catch(() => {});
+      wakeWait();
       return;
     }
     await api('/api/power', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: act }) });

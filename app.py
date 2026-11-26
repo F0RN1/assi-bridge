@@ -738,8 +738,8 @@ async def index():
 
 
 APK_PATHS = [
-    Path.home() / "tools" / "apk-webview" / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk",
-    Path.home() / "tools" / "apk-build" / "app-release-signed.apk",
+    Path.home() / "assi-stack" / "app" / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk",
+    Path.home() / "assi-stack" / "build" / "app-release-signed.apk",
 ]
 APK_PATH = next((p for p in APK_PATHS if p.exists()), APK_PATHS[-1])
 
