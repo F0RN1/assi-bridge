@@ -283,7 +283,7 @@ tailscale serve --bg http://localhost:8787
 клиент Tailscale. Плюс: ничего не публикуется в интернет.
 
 
-## Второй экземпляр (для друга, теста)
+## Второй экземпляр
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File start-friend.ps1
