@@ -357,7 +357,8 @@ def render(messages: list[dict]) -> list[dict]:
     for m in messages:
         if m["type"] == "user":
             text, files = split_files(m.get("text", ""))
-            out.append({"role": "user", "text": text, "time": m["time"]["created"], "files": files})
+            out.append({"id": m.get("id"), "role": "user", "text": text,
+                        "time": m["time"]["created"], "files": files})
         elif m["type"] == "assistant":
             parts = [c.get("text", "") for c in m.get("content") or [] if c.get("type") == "text"]
             text = "".join(parts)
@@ -365,7 +366,7 @@ def render(messages: list[dict]) -> list[dict]:
             # иначе на телефоне висит пустой пузырь с точками
             if not text.strip() and not (m.get("error") or {}).get("message"):
                 continue
-            out.append({"role": "assistant", "text": text, "time": m["time"]["created"],
+            out.append({"id": m.get("id"), "role": "assistant", "text": text, "time": m["time"]["created"],
                         "done": bool(m["time"].get("completed")),
                         "error": (m.get("error") or {}).get("message")})
     return out
