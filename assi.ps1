@@ -19,7 +19,9 @@ $state = Join-Path $root 'bridge.json'
 $cfCfg = Join-Path $env:USERPROFILE '.cloudflared\config.yml'
 $cf = Join-Path $env:USERPROFILE '.local\bin\cloudflared.exe'
 if (-not (Test-Path $cf)) { $cf = (Get-Command cloudflared -ErrorAction SilentlyContinue).Source }
-$tunnelLog = Join-Path $root 'tunnel.log'
+$logs = Join-Path $root 'logs'
+New-Item -ItemType Directory -Force -Path $logs | Out-Null
+$tunnelLog = Join-Path $logs 'tunnel.log'
 
 $port = 8787
 $stateObj = $null
@@ -83,7 +85,7 @@ function Start-Bridge {
     if (-not (Bridge-Running)) {
         Write-Host "поднимаю мост…"
         Start-Process -FilePath $py -ArgumentList '-u', 'app.py' -WorkingDirectory $root -WindowStyle Hidden `
-            -RedirectStandardOutput "$root\bridge.run.log" -RedirectStandardError "$root\bridge.err.log"
+            -RedirectStandardOutput "$logs\bridge.run.log" -RedirectStandardError "$logs\bridge.err.log"
     }
     for ($i = 0; $i -lt 60; $i++) {
         if (Ping-Bridge) { break }
@@ -112,7 +114,7 @@ function Start-Tunnel {
         if ($st.tunnel_token) {
             Write-Host "поднимаю туннель (постоянный адрес)…"
             Start-Process -FilePath $cf -ArgumentList 'tunnel', '--no-autoupdate', 'run', '--token', $st.tunnel_token `
-                -WindowStyle Hidden -RedirectStandardOutput "$root\tunnel.log" -RedirectStandardError "$root\tunnel.err.log"
+                -WindowStyle Hidden -RedirectStandardOutput "$logs\tunnel.log" -RedirectStandardError "$logs\tunnel.err.log"
             if ($st.public_url) { Write-Host "адрес: $($st.public_url)" }
             return
         }
@@ -122,7 +124,7 @@ function Start-Tunnel {
     Write-Host "поднимаю туннель…"
     Remove-Item $tunnelLog -Force
     Start-Process -FilePath $cf -ArgumentList 'tunnel', '--url', "http://127.0.0.1:$port", '--no-autoupdate' `
-        -WindowStyle Hidden -RedirectStandardOutput $tunnelLog -RedirectStandardError "$root\tunnel.err.log"
+        -WindowStyle Hidden -RedirectStandardOutput $tunnelLog -RedirectStandardError "$logs\tunnel.err.log"
     for ($i = 0; $i -lt 40; $i++) {
         Start-Sleep -Milliseconds 500
         if (-not (Test-Path $tunnelLog)) { continue }
@@ -148,7 +150,7 @@ function Start-Tray {
 function Start-Gate {
     if (-not (Get-NetTCPConnection -LocalPort $port -State Listen)) {
         Start-Process -FilePath $py -ArgumentList '-u', 'wake_gate.py' -WorkingDirectory $root -WindowStyle Hidden `
-            -RedirectStandardOutput "$root\gate.log" -RedirectStandardError "$root\gate.err.log"
+            -RedirectStandardOutput "$logs\gate.log" -RedirectStandardError "$logs\gate.err.log"
         Start-Sleep 2
     }
 }

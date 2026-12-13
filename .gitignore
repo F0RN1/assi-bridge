@@ -1,6 +1,7 @@
 .venv/
 __pycache__/
 *.pyc
+logs/
 bridge.json
 bridge-*.json
 client*.log

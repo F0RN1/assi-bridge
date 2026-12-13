@@ -8,6 +8,9 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).parent
+# Все журналы — в bridge\logs\ (создаётся при старте).
+LOGS = ROOT / "logs"
+LOGS.mkdir(exist_ok=True)
 # Экземпляр можно запускать по несколько: параметры через переменные окружения.
 INSTANCE = os.environ.get("ASSI_INSTANCE", "assi")
 STATE = ROOT / f"bridge{'' if INSTANCE == 'assi' else '-' + INSTANCE}.json"
@@ -132,7 +135,7 @@ def _spawn_assi(action: str, delay: int = 2) -> None:
     # CREATE_NO_WINDOW (0x08000000), а не DETACHED_PROCESS: с DETACHED_PROCESS
     # PowerShell молча ничего не делает (проверено).
     flags = 0x08000000 | 0x00000200
-    log = open(ROOT / "assi-spawn.log", "a", encoding="utf-8")
+    log = open(LOGS / "assi-spawn.log", "a", encoding="utf-8")
     subprocess.Popen([ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
                      cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                      creationflags=flags, close_fds=True)
@@ -287,7 +290,7 @@ async def assetlinks():
 
 
 
-CLIENT_LOG = ROOT / (f"client{'' if INSTANCE == 'assi' else '-' + INSTANCE}.log")
+CLIENT_LOG = LOGS / (f"client{'' if INSTANCE == 'assi' else '-' + INSTANCE}.log")
 SHARE_DIR = ROOT / ("shared" if INSTANCE == "assi" else f"shared-{INSTANCE}")
 
 

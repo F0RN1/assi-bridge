@@ -96,7 +96,9 @@ def resume() -> None:
     exe = ROOT / "assi.ps1"
     ps = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
                       "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-    log = open(ROOT / "gate.log", "a", encoding="utf-8")
+    logs = ROOT / "logs"
+    logs.mkdir(exist_ok=True)
+    log = open(logs / "gate.log", "a", encoding="utf-8")
     try:
         subprocess.Popen(
             [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(exe), "resume"],
