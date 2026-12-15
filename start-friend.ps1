@@ -4,6 +4,7 @@
 $ErrorActionPreference = 'SilentlyContinue'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
+New-Item -ItemType Directory -Force -Path (Join-Path $root 'logs') | Out-Null
 
 $env:ASSI_INSTANCE = 'friend'
 $env:ASSI_PORT = '8788'
@@ -15,7 +16,7 @@ try { $busy = (Test-NetConnection -ComputerName 127.0.0.1 -Port 8788 -WarningAct
 
 if (-not $busy) {
     Start-Process -FilePath "$root\.venv\Scripts\python.exe" -ArgumentList '-u', 'app.py' -WorkingDirectory $root -WindowStyle Hidden `
-        -RedirectStandardOutput "$root\friend.run.log" -RedirectStandardError "$root\friend.err.log"
+        -RedirectStandardOutput "$root\logs\friend.run.log" -RedirectStandardError "$root\logs\friend.err.log"
 }
 
 for ($i = 0; $i -lt 60; $i++) {

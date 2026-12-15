@@ -398,6 +398,7 @@ if (new URLSearchParams(location.search).get('token')) localStorage.setItem('tok
 let pendingFiles = [];
 let nodes = [];
 let busy = false;
+let streaming = null;   // текущий пузырь ответа, который растёт из SSE
 let curSid = null, streamSid = null;
 
 /* статус в шапке: "ждёт" / "думает…" / "печатает…" / "смотрит файл…" / "распознаёт…" */
@@ -533,9 +534,17 @@ function scrollDown(instant) {
   else log.scrollTo({ top: log.scrollHeight, behavior: 'smooth' });
 }
 
+function roleCls(m) {
+  return 'msg ' + (m.role === 'user' ? 'me' : m.error ? 'err' : 'ai');
+}
+
 function makeNode(m) {
   const d = document.createElement('div');
-  d.className = 'msg ' + (m.role === 'user' ? 'me' : m.error ? 'err' : 'ai');
+  d.className = roleCls(m);
+  d._id = m.id || '';            // id сообщения — по нему склеиваем историю и живой поток
+  d._role = m.role;
+  d._raw = m.text || '';
+  d._files = (m.files || []).join(',');
   d._text = document.createElement('div');
   d.appendChild(d._text);
   d._sig = '';
@@ -543,8 +552,13 @@ function makeNode(m) {
 }
 
 function paintNode(d, m) {
+  // класс всегда берём из сообщения: узел мог быть создан «моим» пузырём, а приехать ответом
+  d.className = roleCls(m);
+  d._role = m.role;
+  d._raw = m.text || '';
+  d._files = (m.files || []).join(',');
   if (m.role === 'user') {
-    const sig = 'u' + m.text + '|' + (m.files || []).join(',');
+    const sig = 'u' + m.text + '|' + d._files;
     if (d._sig === sig) return false;
     d._sig = sig;
     d._text.innerHTML = md(m.text || '');
@@ -568,6 +582,7 @@ function paintNode(d, m) {
   const sig = 'a' + (m.text || '') + '|' + (m.done ? 1 : 0);
   if (d._sig === sig) return false;
   d._sig = sig;
+  d.classList.toggle('pending', !m.done);
   if (m.done && !m.text) {
     // служебный шаг агента (вызов инструментов) — пузырь не показываем
     d.style.display = 'none';
@@ -585,21 +600,72 @@ function paintNode(d, m) {
     linkPaths(d._text);
     d._text.classList.add('caret');
   }
-  d.classList.toggle('pending', !m.done);
   return true;
 }
 
+const sameText = (a, b) => (a || '') === (b || '');
+const filesKey = m => (m.files || []).join(',');
+
 function render(messages) {
   const stick = nearBottom();
-  if (messages.length < nodes.length) {
-    log.innerHTML = ''; nodes = [];
-  }
   let changed = false;
-  messages.forEach((m, i) => {
-    if (!nodes[i]) { nodes[i] = makeNode(m); log.appendChild(nodes[i]); changed = true; }
-    if (paintNode(nodes[i], m)) changed = true;
+
+  // 1. Оптимистичное сообщение (без id): как только сервер вернул такое же — отдаём узлу
+  //    настоящий id. Раньше склейка шла по индексу, и один пропущенный служебный шаг агента
+  //    сдвигал всю ленту: ответ попадал в «мой» пузырь, а сообщения задваивались.
+  const known = new Set(nodes.filter(n => n._id).map(n => n._id));
+  nodes.filter(n => !n._id).forEach(n => {
+    const m = messages.find(x => !known.has(x.id) && x.role === n._role &&
+                                 sameText(x.text, n._raw) && filesKey(x) === n._files);
+    if (m) { n._id = m.id; known.add(m.id); }
   });
-  while (nodes.length > messages.length) { nodes.pop().remove(); changed = true; }
+  // живой поток без id подхватывает id ответа, который уже появился в истории
+  if (streaming && streaming.node && !streaming.node._id) {
+    const cands = messages.filter(x => x.role === 'assistant' && !known.has(x.id));
+    const last = cands[cands.length - 1];
+    if (last && (!streaming.text || last.text.startsWith(streaming.text.slice(0, 40))
+                 || streaming.text.startsWith(last.text.slice(0, 40)))) {
+      streaming.node._id = last.id; known.add(last.id);
+    }
+  }
+
+  const byId = new Map();
+  nodes.forEach(n => { if (n._id && !byId.has(n._id)) byId.set(n._id, n); });
+
+  const ordered = [];
+  messages.forEach(m => {
+    let n = byId.get(m.id);
+    if (!n) {
+      n = makeNode(m);
+      if (m.id) byId.set(m.id, n);
+      changed = true;
+    }
+    // живой поток историей не перебиваем — она отстаёт
+    if (!(streaming && streaming.node === n) && paintNode(n, m)) changed = true;
+    ordered.push(n);
+  });
+
+  // 2. Осиротевшие узлы: неотправленное «моё» держим до подтверждения, живой поток — свой, остальное убираем
+  const shown = new Set(ordered);
+  nodes.forEach(n => {
+    if (shown.has(n)) return;
+    if ((streaming && streaming.node === n) || (!n._id && n._role === 'user')) ordered.push(n);
+  });
+
+  // 3. Порядок в DOM и удаление лишнего
+  let prev = null;
+  ordered.forEach(n => {
+    if (n.parentNode !== log) { log.appendChild(n); changed = true; }
+    else {
+      const want = prev ? prev.nextSibling : log.firstChild;
+      if (want !== n) { log.insertBefore(n, want); changed = true; }
+    }
+    prev = n;
+  });
+  const keep = new Set(ordered);
+  Array.from(log.children).forEach(n => { if (!keep.has(n)) { n.remove(); changed = true; } });
+
+  nodes = ordered;
   if (stick && changed) scrollDown(false);
 }
 
@@ -620,7 +686,7 @@ async function refresh() {
     const msgs = h.messages;
     if (h.session !== curSid) { curSid = h.session; paintSessions(); }
     reconcile(msgs);
-    if (!streaming) render(msgs);
+    render(msgs);
     if (!busy && !streaming) setStat('ждёт', false);
   } catch (e) {
     // статус уже поставлен netDown() внутри api(); повторная попытка — на следующем тике
@@ -629,16 +695,13 @@ async function refresh() {
 }
 
 function reconcile(msgs) {
-  if (!busy && !streaming) return;
+  if (!busy) return;
   const lastUser = msgs.map(m => m.role).lastIndexOf('user');
-  const tail = lastUser < 0 ? msgs : msgs.slice(lastUser + 1);
-  const done = tail.filter(m => m.role === 'assistant' && m.done).pop();
+  if (lastUser < 0) return;
+  const done = msgs.slice(lastUser + 1).filter(m => m.role === 'assistant' && m.done).pop();
   if (!done) return;
-  if (streaming) {
-    paintNode(streaming.node, { role: 'assistant', text: done.text || streaming.text, done: true });
-    streaming = null;
-  }
   busy = false;
+  streaming = null;              // текст дальше возьмётся из истории (render)
   setStat('ждёт', false);
   notify();
 }
@@ -653,12 +716,10 @@ async function send() {
   busy = true;
   setStat('думает…', true);
   const guess = { role: 'user', text, files: files.map(f => f.path) };
-  nodes.push(makeNode(guess)); log.appendChild(nodes[nodes.length - 1]);
-  paintNode(nodes[nodes.length - 1], guess);
-  const draft = makeNode({ role: 'assistant', text: '', done: false });
-  paintNode(draft, { role: 'assistant', text: '', done: false });
-  nodes.push(draft); log.appendChild(draft);
-  streaming = { node: draft, text: '', msg: null };
+  const gn = makeNode(guess);
+  nodes.push(gn); log.appendChild(gn);
+  paintNode(gn, guess);
+  streaming = null;              // заготовку ответа не рисуем: пузырь появится с первым куском текста
   streamSid = curSid;
   scrollDown(true);
   if (navigator.vibrate) navigator.vibrate(15);
@@ -666,7 +727,7 @@ async function send() {
     await api('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                              body: JSON.stringify({ text, files: files.map(f => f.path) }) });
   } catch (e) {
-    const err = makeNode({ role: 'assistant', error: e.message });
+    const err = makeNode({ id: 'err:' + Date.now(), role: 'assistant', error: e.message });
     paintNode(err, { role: 'assistant', error: e.message });
     nodes.push(err); log.appendChild(err);
     streaming = null; busy = false; setStat('ошибка', false);
@@ -674,7 +735,7 @@ async function send() {
 }
 
 /* ---------- поток ответа (SSE) ---------- */
-let streaming = null, esrc = null, lastEvt = Date.now();
+let esrc = null, lastEvt = Date.now();
 
 function openStream() {
   if (esrc || !token) return;
@@ -687,26 +748,33 @@ function openStream() {
     const d = e.data || {};
     if (e.type === 'session.text.started') {
       setStat('печатает…', true);
+      const mid = d.assistantMessageID || '';
       if (!streaming) {
-        const n = makeNode({ role: 'assistant', text: '', done: false });
-        paintNode(n, { role: 'assistant', text: '', done: false });
+        const n = makeNode({ id: mid, role: 'assistant', text: '', done: false });
+        paintNode(n, { id: mid, role: 'assistant', text: '', done: false });
         nodes.push(n); log.appendChild(n);
-        streaming = { node: n, text: '', msg: null };
+        streaming = { node: n, text: '', msg: mid };
+      } else {
+        streaming.msg = mid || streaming.msg;
+        if (mid && !streaming.node._id) streaming.node._id = mid;
       }
-      streaming.msg = d.assistantMessageID || null;
       if (nearBottom()) scrollDown(false);
       return;
     }
     if (e.type === 'session.text.delta') {
       setStat('печатает…', true);
+      const mid = d.assistantMessageID || '';
       if (!streaming) {
-        const n = makeNode({ role: 'assistant', text: '', done: false });
+        const n = makeNode({ id: mid, role: 'assistant', text: '', done: false });
+        paintNode(n, { id: mid, role: 'assistant', text: '', done: false });
         nodes.push(n); log.appendChild(n);
-        streaming = { node: n, text: '', msg: d.assistantMessageID || null };
+        streaming = { node: n, text: '', msg: mid };
+      } else {
+        streaming.msg = mid || streaming.msg;
+        if (mid && !streaming.node._id) streaming.node._id = mid;
       }
       streaming.text += d.delta || '';
       paintNode(streaming.node, { role: 'assistant', text: streaming.text, done: false });
-      streaming.node._sig = 'x';
       if (nearBottom()) scrollDown(false);
       return;
     }
@@ -1071,21 +1139,46 @@ async function srvRender() {
 $('srvclose').onclick = () => srvBox.classList.remove('on');
 $('srvrefresh').onclick = srvRender;
 
-const NAMES = { wake: 'Разбудить ноут (WOL)?', lock: 'Заблокировать ноут?', sleep: 'Усыпить ноут?', reboot: 'Перезагрузить ноут?', shutdown: 'Выключить ноут?' };
+const NAMES = { wake: 'Разбудить ноут (WOL)?', lock: 'Заблокировать ноут?', sleep: 'Усыпить ноут?', reboot: 'Перезагрузить ноут?', shutdown: 'Выключить ноут?', stopserver: 'Остановить сервер? Чат замолчит, пока не включишь его снова с телефона.' };
+async function wakeWait() {
+  for (let i = 0; i < 60; i++) {
+    await new Promise(r => setTimeout(r, 1500));
+    try {
+      const r = await fetch('/api/ping?_=' + Date.now(), { cache: 'no-store' });
+      if (!r.ok) continue;
+      const j = await r.json().catch(() => null);
+      if (j && j.ok) {
+        toast('Ноут проснулся');
+        setStat('ждёт', false);
+        if (navigator.vibrate) navigator.vibrate([20, 60, 20]);
+        return;
+      }
+    } catch (_) {}
+  }
+  toast('Ноут не проснулся — проверь Wake on Magic Packet в свойствах адаптера');
+  setStat('ждёт', false);
+}
+
 $('pw').onclick = () => { if (!token) return; $('sheet').classList.add('on'); };
 $('sheet').onclick = async (e) => {
   if (e.target === $('sheet')) { $('sheet').classList.remove('on'); return; }
-  const act = e.target.dataset.act;
+  const rowEl = e.target.closest ? e.target.closest('[data-act]') : null;
+  const act = rowEl ? rowEl.dataset.act : null;
+  logc('sheet: act=' + act);
   if (!act) return;
   $('sheet').classList.remove('on');
   if (act === 'srvinfo') { srvBox.classList.add('on'); srvRender(); return; }
   if (!confirm(NAMES[act])) return;
   try {
     if (act === 'wake' && window.AssiNative && AssiNative.hasWol()) {
-      const info = await api('/api/wol-info').catch(() => null);
-      const ok = AssiNative.wake(info ? info.mac : '', info ? info.broadcasts : '');
-      setStat(ok ? 'сигнал пробуждения ушёл' : 'не смог отправить', false);
+      // MAC и адреса уже сохранены в приложении — сервер может спать, его не ждём
+      const ok = AssiNative.wake('', '');
+      if (!ok) { toast('Нет MAC ноута: сохранится, когда откроешь приложение при включённом ноуте'); return; }
+      toast('Сигнал пробуждения отправлен');
+      setStat('посылаю сигнал…', true);
       if (navigator.vibrate) navigator.vibrate(30);
+      api('/api/wol-info').then(i => { try { AssiNative.setWol(i.mac, i.broadcasts); } catch (_) {} }).catch(() => {});
+      wakeWait();
       return;
     }
     await api('/api/power', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: act }) });

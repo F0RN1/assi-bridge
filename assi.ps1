@@ -17,7 +17,9 @@ $state = Join-Path $root 'bridge.json'
 $cfCfg = Join-Path $env:USERPROFILE '.cloudflared\config.yml'
 $cf = Join-Path $env:USERPROFILE '.local\bin\cloudflared.exe'
 if (-not (Test-Path $cf)) { $cf = (Get-Command cloudflared -ErrorAction SilentlyContinue).Source }
-$tunnelLog = Join-Path $root 'tunnel.log'
+$logs = Join-Path $root 'logs'
+New-Item -ItemType Directory -Force -Path $logs | Out-Null
+$tunnelLog = Join-Path $logs 'tunnel.log'
 
 $port = 8787
 $stateObj = $null
@@ -66,10 +68,15 @@ function Save-StateUrl([string]$url) {
 
 function Start-Bridge {
     if (-not (Test-Path $py)) { Write-Host "нет окружения: запусти setup.ps1" -ForegroundColor Red; return }
+    # даём «спящему порту» умереть: иначе мост не сядет на занятый порт
+    for ($i = 0; $i -lt 24; $i++) {
+        if (-not (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 500
+    }
     if (-not (Bridge-Running)) {
         Write-Host "поднимаю мост…"
         Start-Process -FilePath $py -ArgumentList '-u', 'app.py' -WorkingDirectory $root -WindowStyle Hidden `
-            -RedirectStandardOutput "$root\bridge.run.log" -RedirectStandardError "$root\bridge.err.log"
+            -RedirectStandardOutput "$logs\bridge.run.log" -RedirectStandardError "$logs\bridge.err.log"
     }
     for ($i = 0; $i -lt 60; $i++) {
         if (Ping-Bridge) { break }
@@ -98,7 +105,7 @@ function Start-Tunnel {
         if ($st.tunnel_token) {
             Write-Host "поднимаю туннель (постоянный адрес)…"
             Start-Process -FilePath $cf -ArgumentList 'tunnel', '--no-autoupdate', 'run', '--token', $st.tunnel_token `
-                -WindowStyle Hidden -RedirectStandardOutput "$root\tunnel.log" -RedirectStandardError "$root\tunnel.err.log"
+                -WindowStyle Hidden -RedirectStandardOutput "$logs\tunnel.log" -RedirectStandardError "$logs\tunnel.err.log"
             if ($st.public_url) { Write-Host "адрес: $($st.public_url)" }
             return
         }
@@ -108,7 +115,7 @@ function Start-Tunnel {
     Write-Host "поднимаю туннель…"
     Remove-Item $tunnelLog -Force
     Start-Process -FilePath $cf -ArgumentList 'tunnel', '--url', "http://127.0.0.1:$port", '--no-autoupdate' `
-        -WindowStyle Hidden -RedirectStandardOutput $tunnelLog -RedirectStandardError "$root\tunnel.err.log"
+        -WindowStyle Hidden -RedirectStandardOutput $tunnelLog -RedirectStandardError "$logs\tunnel.err.log"
     for ($i = 0; $i -lt 40; $i++) {
         Start-Sleep -Milliseconds 500
         if (-not (Test-Path $tunnelLog)) { continue }
@@ -129,6 +136,14 @@ function Start-Tray {
     if (Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" |
         Where-Object { $_.CommandLine -like '*phone_tray.py*' }) { return }
     Start-Process -FilePath $pyw -ArgumentList (Join-Path $root 'phone_tray.py') -WorkingDirectory $root
+}
+
+function Start-Gate {
+    if (-not (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) {
+        Start-Process -FilePath $py -ArgumentList '-u', 'wake_gate.py' -WorkingDirectory $root -WindowStyle Hidden `
+            -RedirectStandardOutput "$logs\gate.log" -RedirectStandardError "$logs\gate.err.log"
+        Start-Sleep 2
+    }
 }
 
 function Start-All {
@@ -155,9 +170,41 @@ function Stop-All {
     Write-Host "сервер остановлен"
 }
 
+function Pause-All {
+    Write-Host "выключаю мост (порт остаётся для телефона)…"
+    Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
+        Where-Object { $_.CommandLine -like '*app.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+    Start-Sleep 2
+    Start-Gate
+    Write-Host "сервер выключен — включить можно с телефона"
+}
+
+function Restart-All {
+    Write-Host "перезапускаю мост…"
+    Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
+        Where-Object { $_.CommandLine -like '*app.py*' -or $_.CommandLine -like '*wake_gate.py*' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+    for ($i = 0; $i -lt 24; $i++) {
+        if (-not (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    Start-All
+}
+
 switch ($Action) {
     'on' { Start-All }
     'off' { Stop-All }
+    'pause' { Pause-All }
+    'restart' { Restart-All }
+    'resume' {
+        Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
+            Where-Object { $_.CommandLine -like '*wake_gate.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+        for ($i = 0; $i -lt 24; $i++) {
+            if (-not (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) { break }
+            Start-Sleep -Milliseconds 500
+        }
+        Start-All
+    }
     'toggle' { if ((Get-Activity).Bridge) { Stop-All } else { Start-All } }
     'status' {
         $a = Get-Activity

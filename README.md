@@ -216,7 +216,7 @@ ingress:
 Cloudflare Worker (`registrar/worker.js`), который по пригласительному коду создаёт туннель,
 DNS-запись `<имя>.assi.pro` и возвращает готовый `tunnel_token`.
 
-Регистратор уже развёрнут и работает: **`https://assi-registrar.kmgnyhju.workers.dev`**
+Регистратор уже развёрнут и работает: **`https://registrar.assi.pro`**
 (проверка живости — `GET /health` → `{"ok":true}`). Его адрес вписан в `setup.ps1`,
 поэтому отдельно ничего настраивать не нужно: нужен только **код приглашения**.
 

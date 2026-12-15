@@ -12,12 +12,20 @@
 
 param(
     [switch]$Autostart,
-    [string]$Name = ''
+    [string]$Name = '',
+    # Неинтерактивный режим (для скриптов/ВМ): вариант доступа 1/2/3 и код.
+    [ValidateSet('', '1', '2', '3')][string]$Access = '',
+    [string]$Invite = '',
+    [string]$AddressName = '',
+    [switch]$NoBrowser
 )
+
+# PowerShell 5.1 по умолчанию ходит по старому TLS — включаем 1.2 сразу для всего скрипта.
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 
 # Адрес регистратора (Cloudflare Worker из папки registrar/), без слэша на конце.
 # Пусто — постоянные адреса не предлагаются, останутся временные *.trycloudflare.com.
-$RegistrarUrl = 'https://assi-registrar.kmgnyhju.workers.dev'
+$RegistrarUrl = 'https://registrar.assi.pro'
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -33,7 +41,7 @@ function Register-Name([string]$nm) {
         Say "в setup.ps1 не заполнен `$RegistrarUrl — постоянный адрес сейчас недоступен" -ForegroundColor Yellow
         return $null
     }
-    $inv = (Read-Host "Пригласительный код").Trim()
+    $inv = if ($Invite) { $Invite } else { (Read-Host "Пригласительный код").Trim() }
     $body = @{ name = $nm; invite = $inv } | ConvertTo-Json -Compress
     try {
         return Invoke-RestMethod -Uri ($RegistrarUrl.TrimEnd('/') + '/register') -Method Post `
@@ -51,24 +59,49 @@ Say "== Assi: установка =="
 Say "папка: $root"
 
 # --- Python ---------------------------------------------------------------
-$pyCmd = $null
-foreach ($cand in @(@('py', '-3.12'), @('python', ''), @('python3', ''))) {
-    $exe = Get-Command $cand[0] -ErrorAction SilentlyContinue
-    if (-not $exe) { continue }
-    $args = @($cand[1..($cand.Length - 1)] | Where-Object { $_ })
-    $ver = & $cand[0] @args -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
-    if ($ver -and [version]$ver -ge [version]'3.10') { $pyCmd = $cand; break }
+function Find-Python {
+    foreach ($cand in @(@('py', '-3.12'), @('python', ''), @('python3', ''))) {
+        $exe = Get-Command $cand[0] -ErrorAction SilentlyContinue
+        if (-not $exe) { continue }
+        # Заглушка Microsoft Store (WindowsApps\python.exe) — не настоящий Python.
+        if ($exe.Source -like '*\WindowsApps\*') { continue }
+        $a = @($cand[1..($cand.Length - 1)] | Where-Object { $_ })
+        $ver = $null
+        try { $ver = (& $cand[0] @a -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>&1 | Out-String).Trim() } catch { $ver = $null }
+        if ($ver -match '^\d+\.\d+$' -and [version]$ver -ge [version]'3.10') { return ,$cand }
+    }
+    # Python из установки по умолчанию, даже если его нет в PATH.
+    foreach ($dir in @("$env:LOCALAPPDATA\Programs\Python\Python312", "$env:ProgramFiles\Python312", "${env:ProgramFiles(x86)}\Python312")) {
+        $exe = Join-Path $dir 'python.exe'
+        if (Test-Path $exe) { return ,@($exe) }
+    }
+    return $null
 }
+
+$pyCmd = Find-Python
 if (-not $pyCmd) {
     Say "Python не найден — ставлю Python 3.12…"
-    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-        Fail "нет winget. Поставь Python 3.12 с https://www.python.org/downloads/ (галочка 'Add python.exe to PATH') и запусти setup.ps1 снова"
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        winget install -e --id Python.Python.3.12 --accept-source-agreements --accept-package-agreements
+    } else {
+        Say "winget нет — качаю установщик с python.org (27 МБ)…"
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $pySetup = Join-Path $env:TEMP 'python-3.12.10-amd64.exe'
+        try {
+            Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe' -OutFile $pySetup -UseBasicParsing
+        } catch {
+            Fail "не удалось скачать Python ($($_.Exception.Message)). Проверь интернет и запусти setup.ps1 снова"
+        }
+        Say "ставлю Python 3.12 (тихо, около минуты)…"
+        Start-Process -FilePath $pySetup -ArgumentList '/quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_launcher=1' -Wait
+        Remove-Item $pySetup -Force -ErrorAction SilentlyContinue
     }
-    winget install -e --id Python.Python.3.12 --accept-source-agreements --accept-package-agreements
-    $pyCmd = @('py', '-3.12')
+    $pyCmd = Find-Python
+    if (-not $pyCmd) { Fail "Python не найден после установки. Перезапусти setup.ps1 (или поставь Python 3.12 с python.org)" }
 }
 $pyExe = $pyCmd[0]
-$pyArgs = @($pyCmd[1..($pyCmd.Length - 1)] | Where-Object { $_ })
+$pyArgs = @()
+if ($pyCmd.Length -gt 1) { $pyArgs = @($pyCmd[1..($pyCmd.Length - 1)] | Where-Object { $_ }) }
 Say "Python: $pyExe $pyArgs"
 
 # --- окружение ------------------------------------------------------------
@@ -90,13 +123,19 @@ if (-not (Test-Path $cf)) { $cf = (Get-Command cloudflared -ErrorAction Silently
 if (-not $cf) {
     Say ""
     Say "Для доступа с телефона через интернет нужен cloudflared (бесплатно, без аккаунта)."
-    $ans = Read-Host "Поставить cloudflared сейчас? [Y/n]"
+    $ans = if ($Access) { 'y' } else { Read-Host "Поставить cloudflared сейчас? [Y/n]" }
     if ($ans -notmatch '^[nN]') {
-        if (Get-Command winget -ErrorAction SilentlyContinue) {
-            winget install -e --id Cloudflare.cloudflared --accept-source-agreements --accept-package-agreements
-            $cf = (Get-Command cloudflared -ErrorAction SilentlyContinue).Source
+        Say "качаю cloudflared (55 МБ)…"
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $cfTarget = Join-Path $env:USERPROFILE '.local\bin\cloudflared.exe'
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $cfTarget) | Out-Null
+        try {
+            Invoke-WebRequest -Uri 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' -OutFile $cfTarget -UseBasicParsing
+            $cf = $cfTarget
+            Say "cloudflared: $cf"
+        } catch {
+            Say "не вышло скачать ($($_.Exception.Message)) — скачай вручную: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/"
         }
-        if (-not $cf) { Say "не вышло автоматически — скачай вручную: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/" }
     }
 }
 
@@ -144,12 +183,20 @@ if (-not $cfg.public_url -and -not $cfg.tunnel_token) {
     Say "     но меняется при каждом запуске (код подключения тоже обновляется)"
     Say "  2) постоянный <имя>.assi.pro по пригласительному коду — адрес не меняется"
     Say "  3) свой домен — если cloudflared уже настроен на этот ПК"
-    do { $pick = (Read-Host "Выбор [1/2/3], Enter — временный").Trim() } while ($pick -notin @('', '1', '2', '3'))
+    $pick = $Access
+    if (-not $pick) {
+        do { $pick = (Read-Host "Выбор [1/2/3], Enter — временный").Trim() } while ($pick -notin @('', '1', '2', '3'))
+    } else {
+        Say "вариант доступа: $pick"
+    }
     if ($pick -eq '2') {
         while ($true) {
-            $nm = (Read-Host "Имя для адреса (2–8 символов: a-z, 0-9)").Trim().ToLower()
+            $nm = $AddressName
+            if (-not $nm -and $Access -and $Name) { $nm = $Name }
+            if (-not $nm) { $nm = (Read-Host "Имя для адреса (2–8 символов: a-z, 0-9)").Trim().ToLower() }
             if ($nm -notmatch '^[a-z0-9]{2,8}$') {
                 Say "не подходит: только a-z и 0-9, длина 2–8" -ForegroundColor Yellow
+                if ($Access) { Fail "имя для адреса '$nm' не подходит (2–8 символов: a-z, 0-9)" }
                 continue
             }
             $res = Register-Name $nm
@@ -160,6 +207,7 @@ if (-not $cfg.public_url -and -not $cfg.tunnel_token) {
                 Say "постоянный адрес: https://$nm.assi.pro"
                 break
             }
+            if ($Access) { Fail "не удалось занять адрес $nm.assi.pro (занято или код не подошёл)" }
             $again = (Read-Host "Попробовать другое имя? [Y/n]").Trim()
             if ($again -match '^[nN]') { break }
         }
@@ -209,4 +257,4 @@ Say " «код подключения» — всё, можно пользова�
 Say "=============================================="
 Say ""
 
-Start-Process "http://127.0.0.1:$($cfg.port)/local"
+if (-not $NoBrowser) { Start-Process "http://127.0.0.1:$($cfg.port)/local" }

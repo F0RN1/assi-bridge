@@ -8,6 +8,9 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).parent
+# Все журналы — в bridge\logs\ (создаётся при старте).
+LOGS = ROOT / "logs"
+LOGS.mkdir(exist_ok=True)
 # Экземпляр можно запускать по несколько: параметры через переменные окружения.
 INSTANCE = os.environ.get("ASSI_INSTANCE", "assi")
 STATE = ROOT / f"bridge{'' if INSTANCE == 'assi' else '-' + INSTANCE}.json"
@@ -121,6 +124,21 @@ def owner_only() -> None:
 @app.get("/api/ping")
 async def ping():
     return {"ok": True, "owner": OWNER, "instance": INSTANCE, "name": state.get("name") or INSTANCE}
+
+
+def _spawn_assi(action: str, delay: int = 2) -> None:
+    """Выполнить assi.ps1 <action> отдельно от моста (мост при этом может быть убит)."""
+    script = ROOT / "assi.ps1"
+    cmd = (f"Start-Sleep {delay}; & '{script}' {action}")
+    ps = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                      "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    # CREATE_NO_WINDOW (0x08000000), а не DETACHED_PROCESS: с DETACHED_PROCESS
+    # PowerShell молча ничего не делает (проверено).
+    flags = 0x08000000 | 0x00000200
+    log = open(LOGS / "assi-spawn.log", "a", encoding="utf-8")
+    subprocess.Popen([ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+                     cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                     creationflags=flags, close_fds=True)
 
 
 @app.get("/api/server")
@@ -252,7 +270,7 @@ async def assetlinks():
 
 
 
-CLIENT_LOG = ROOT / (f"client{'' if INSTANCE == 'assi' else '-' + INSTANCE}.log")
+CLIENT_LOG = LOGS / (f"client{'' if INSTANCE == 'assi' else '-' + INSTANCE}.log")
 SHARE_DIR = ROOT / ("shared" if INSTANCE == "assi" else f"shared-{INSTANCE}")
 
 
@@ -322,7 +340,8 @@ def render(messages: list[dict]) -> list[dict]:
     for m in messages:
         if m["type"] == "user":
             text, files = split_files(m.get("text", ""))
-            out.append({"role": "user", "text": text, "time": m["time"]["created"], "files": files})
+            out.append({"id": m.get("id"), "role": "user", "text": text,
+                        "time": m["time"]["created"], "files": files})
         elif m["type"] == "assistant":
             parts = [c.get("text", "") for c in m.get("content") or [] if c.get("type") == "text"]
             text = "".join(parts)
@@ -330,7 +349,7 @@ def render(messages: list[dict]) -> list[dict]:
             # иначе на телефоне висит пустой пузырь с точками
             if not text.strip() and not (m.get("error") or {}).get("message"):
                 continue
-            out.append({"role": "assistant", "text": text, "time": m["time"]["created"],
+            out.append({"id": m.get("id"), "role": "assistant", "text": text, "time": m["time"]["created"],
                         "done": bool(m["time"].get("completed")),
                         "error": (m.get("error") or {}).get("message")})
     return out
@@ -702,9 +721,10 @@ async def index():
                         headers={"Cache-Control": "no-store, must-revalidate"})
 
 
+FRONT = ROOT.parent
 APK_PATHS = [
-    Path.home() / "tools" / "apk-webview" / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk",
-    Path.home() / "tools" / "apk-build" / "app-release-signed.apk",
+    FRONT / "apk" / "dist" / "app-release-signed.apk",
+    FRONT / "apk" / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk",
 ]
 APK_PATH = next((p for p in APK_PATHS if p.exists()), APK_PATHS[-1])
 
