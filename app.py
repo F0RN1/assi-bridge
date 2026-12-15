@@ -741,9 +741,10 @@ async def index():
                         headers={"Cache-Control": "no-store, must-revalidate"})
 
 
+FRONT = ROOT.parent
 APK_PATHS = [
-    Path.home() / "assi-stack" / "app" / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk",
-    Path.home() / "assi-stack" / "build" / "app-release-signed.apk",
+    FRONT / "apk" / "dist" / "app-release-signed.apk",
+    FRONT / "apk" / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk",
 ]
 APK_PATH = next((p for p in APK_PATHS if p.exists()), APK_PATHS[-1])
 
