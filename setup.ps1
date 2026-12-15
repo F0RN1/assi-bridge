@@ -78,6 +78,16 @@ function Find-Python {
     return $null
 }
 
+function Test-Python-Healthy([object]$cmd) {
+    if (-not $cmd) { return $false }
+    $args2 = @()
+    if ($cmd.Length -gt 1) { $args2 = @($cmd[1..($cmd.Length - 1)] | Where-Object { $_ }) }
+    try {
+        $out = (& $cmd[0] @args2 -c "import sys; print('PYOK')" 2>&1 | Out-String)
+        return [bool]($out -match 'PYOK')
+    } catch { return $false }
+}
+
 $pyCmd = Find-Python
 if (-not $pyCmd) {
     Say "Python не найден — ставлю Python 3.12…"
@@ -94,10 +104,46 @@ if (-not $pyCmd) {
         }
         Say "ставлю Python 3.12 (тихо, около минуты)…"
         Start-Process -FilePath $pySetup -ArgumentList '/quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_launcher=1' -Wait
+        # Установщик возвращается раньше, чем msiexec доделает копирование файлов:
+        # ждём, пока появится стандартная библиотека (Lib\os.py).
+        for ($i = 0; $i -lt 90; $i++) {
+            $ok = $false
+            foreach ($d in @("$env:LOCALAPPDATA\Programs\Python\Python312", "$env:ProgramFiles\Python312", "${env:ProgramFiles(x86)}\Python312")) {
+                if (Test-Path (Join-Path $d 'Lib\os.py')) { $ok = $true }
+            }
+            if ($ok) { break }
+            Start-Sleep -Seconds 2
+        }
         Remove-Item $pySetup -Force -ErrorAction SilentlyContinue
     }
     $pyCmd = Find-Python
     if (-not $pyCmd) { Fail "Python не найден после установки. Перезапусти setup.ps1 (или поставь Python 3.12 с python.org)" }
+}
+if (-not (Test-Python-Healthy $pyCmd)) {
+    Say "Python стоит не полностью (нет стандартной библиотеки) — переустанавливаю…"
+    $pySetup = Join-Path $env:TEMP 'python-3.12.10-amd64.exe'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    if (-not (Test-Path $pySetup)) {
+        try {
+            Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe' -OutFile $pySetup -UseBasicParsing
+        } catch {
+            Fail "Python установлен не полностью. Скачай и запусти python-3.12.10-amd64.exe с python.org (Modify/Repair), затем запусти setup.ps1 снова"
+        }
+    }
+    Start-Process -FilePath $pySetup -ArgumentList '/uninstall /quiet' -Wait -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 5
+    Start-Process -FilePath $pySetup -ArgumentList '/quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_launcher=1' -Wait
+    for ($i = 0; $i -lt 90; $i++) {
+        $ok = $false
+        foreach ($d in @("$env:LOCALAPPDATA\Programs\Python\Python312", "$env:ProgramFiles\Python312", "${env:ProgramFiles(x86)}\Python312")) {
+            if (Test-Path (Join-Path $d 'Lib\os.py')) { $ok = $true }
+        }
+        if ($ok) { break }
+        Start-Sleep -Seconds 2
+    }
+    Remove-Item $pySetup -Force -ErrorAction SilentlyContinue
+    $pyCmd = Find-Python
+    if (-not $pyCmd -or -not (Test-Python-Healthy $pyCmd)) { Fail "Python не удалось поставить полностью. Поставь Python 3.12 с python.org вручную и запусти setup.ps1 снова" }
 }
 $pyExe = $pyCmd[0]
 $pyArgs = @()
