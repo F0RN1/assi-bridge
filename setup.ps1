@@ -20,9 +20,12 @@ param(
     [switch]$NoBrowser
 )
 
+# PowerShell 5.1 по умолчанию ходит по старому TLS — включаем 1.2 сразу для всего скрипта.
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+
 # Адрес регистратора (Cloudflare Worker из папки registrar/), без слэша на конце.
 # Пусто — постоянные адреса не предлагаются, останутся временные *.trycloudflare.com.
-$RegistrarUrl = 'https://assi-registrar.kmgnyhju.workers.dev'
+$RegistrarUrl = 'https://registrar.assi.pro'
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -60,9 +63,12 @@ function Find-Python {
     foreach ($cand in @(@('py', '-3.12'), @('python', ''), @('python3', ''))) {
         $exe = Get-Command $cand[0] -ErrorAction SilentlyContinue
         if (-not $exe) { continue }
+        # Заглушка Microsoft Store (WindowsApps\python.exe) — не настоящий Python.
+        if ($exe.Source -like '*\WindowsApps\*') { continue }
         $a = @($cand[1..($cand.Length - 1)] | Where-Object { $_ })
-        $ver = & $cand[0] @a -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
-        if ($ver -and [version]$ver -ge [version]'3.10') { return ,$cand }
+        $ver = $null
+        try { $ver = (& $cand[0] @a -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>&1 | Out-String).Trim() } catch { $ver = $null }
+        if ($ver -match '^\d+\.\d+$' -and [version]$ver -ge [version]'3.10') { return ,$cand }
     }
     # Python из установки по умолчанию, даже если его нет в PATH.
     foreach ($dir in @("$env:LOCALAPPDATA\Programs\Python\Python312", "$env:ProgramFiles\Python312", "${env:ProgramFiles(x86)}\Python312")) {
@@ -94,7 +100,8 @@ if (-not $pyCmd) {
     if (-not $pyCmd) { Fail "Python не найден после установки. Перезапусти setup.ps1 (или поставь Python 3.12 с python.org)" }
 }
 $pyExe = $pyCmd[0]
-$pyArgs = @($pyCmd[1..($pyCmd.Length - 1)] | Where-Object { $_ })
+$pyArgs = @()
+if ($pyCmd.Length -gt 1) { $pyArgs = @($pyCmd[1..($pyCmd.Length - 1)] | Where-Object { $_ }) }
 Say "Python: $pyExe $pyArgs"
 
 # --- окружение ------------------------------------------------------------
