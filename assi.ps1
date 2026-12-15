@@ -79,7 +79,7 @@ function Start-Bridge {
     if (-not (Test-Path $py)) { Write-Host "нет окружения: запусти setup.ps1" -ForegroundColor Red; return }
     # даём «спящему порту» умереть: иначе мост не сядет на занятый порт
     for ($i = 0; $i -lt 24; $i++) {
-        if (-not (Get-NetTCPConnection -LocalPort $port -State Listen)) { break }
+        if (-not (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) { break }
         Start-Sleep -Milliseconds 500
     }
     if (-not (Bridge-Running)) {
@@ -148,7 +148,7 @@ function Start-Tray {
 }
 
 function Start-Gate {
-    if (-not (Get-NetTCPConnection -LocalPort $port -State Listen)) {
+    if (-not (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) {
         Start-Process -FilePath $py -ArgumentList '-u', 'wake_gate.py' -WorkingDirectory $root -WindowStyle Hidden `
             -RedirectStandardOutput "$logs\gate.log" -RedirectStandardError "$logs\gate.err.log"
         Start-Sleep 2
@@ -198,7 +198,7 @@ function Restart-All {
         Where-Object { $_.CommandLine -like '*app.py*' -or $_.CommandLine -like '*wake_gate.py*' } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
     for ($i = 0; $i -lt 24; $i++) {
-        if (-not (Get-NetTCPConnection -LocalPort $port -State Listen)) { break }
+        if (-not (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) { break }
         Start-Sleep -Milliseconds 500
     }
     Start-All
@@ -213,7 +213,7 @@ switch ($Action) {
         Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
             Where-Object { $_.CommandLine -like '*wake_gate.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
         for ($i = 0; $i -lt 24; $i++) {
-            if (-not (Get-NetTCPConnection -LocalPort $port -State Listen)) { break }
+            if (-not (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)) { break }
             Start-Sleep -Milliseconds 500
         }
         Start-All
