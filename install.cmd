@@ -1,7 +1,15 @@
 @echo off
-chcp 65001 >nul
 cd /d "%~dp0"
-powershell -NoProfile -ExecutionPolicy Bypass -File "setup.ps1" -Autostart
+if not exist "%~dp0setup.ps1" goto nofile
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0setup.ps1" -Autostart
 echo.
-echo Готово. Это окно можно закрыть.
-ping -n 4 127.0.0.1 >nul
+echo Done. You can close this window.
+pause >nul
+exit /b 0
+:nofile
+echo.
+echo setup.ps1 not found next to this file.
+echo Extract the whole ZIP to a folder first, then run install.cmd there.
+echo.
+pause >nul
+exit /b 1
