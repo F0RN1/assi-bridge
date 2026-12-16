@@ -1,17 +1,17 @@
 @echo off
-chcp 65001 >nul
 cd /d "%~dp0"
 if not exist "%~dp0setup.ps1" goto nofile
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0setup.ps1" -Autostart
 echo.
-echo Ð“Ð¾Ñ‚Ð¾Ð²Ð¾. Ð­Ñ‚Ð¾ Ð¾ÐºÐ½Ð¾ Ð¼Ð¾Ð¶Ð½Ð¾ Ð·Ð°ÐºÑ€Ñ‹Ñ‚ÑŒ.
+echo ƒ®â®¢®. â® ®ª­® ¬®¦­® § ªàëâì.
 pause >nul
 exit /b 0
 :nofile
 echo.
-echo Ð ÑÐ´Ð¾Ð¼ Ñ ÑÑ‚Ð¸Ð¼ Ñ„Ð°Ð¹Ð»Ð¾Ð¼ Ð½ÐµÑ‚ setup.ps1.
-echo Ð¡Ð½Ð°Ñ‡Ð°Ð»Ð° Ñ€Ð°ÑÐ¿Ð°ÐºÑƒÐ¹Ñ‚Ðµ Ð²ÐµÑÑŒ ZIP Ð² Ð¿Ð°Ð¿ÐºÑƒ (Ð¿Ñ€Ð°Ð²Ñ‹Ð¹ ÐºÐ»Ð¸Ðº Ð¿Ð¾ Ð°Ñ€Ñ…Ð¸Ð²Ñƒ - "Ð˜Ð·Ð²Ð»ÐµÑ‡ÑŒ Ð²ÑÑ‘"),
-echo Ð¿Ð¾Ñ‚Ð¾Ð¼ Ð·Ð°Ð¿ÑƒÑÐºÐ°Ð¹Ñ‚Ðµ install.cmd Ð¸Ð· Ñ€Ð°ÑÐ¿Ð°ÐºÐ¾Ð²Ð°Ð½Ð½Ð¾Ð¹ Ð¿Ð°Ð¿ÐºÐ¸.
+echo ï¤®¬ á íâ¨¬ ä ©«®¬ ­¥â setup.ps1.
+echo ‘­ ç «  à á¯ ªã©â¥ ¢¥áì ZIP ¢ ¯ ¯ªã
+echo (¯à ¢ë© ª«¨ª ¯®  àå¨¢ã - "ˆ§¢«¥çì ¢á¥"),
+echo   ¯®â®¬ § ¯ãáª ©â¥ install.cmd ¨§ íâ®© ¯ ¯ª¨.
 echo.
 pause >nul
 exit /b 1
