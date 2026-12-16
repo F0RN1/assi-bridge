@@ -4,7 +4,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).parent
@@ -727,13 +727,15 @@ APK_PATHS = [
     FRONT / "apk" / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk",
 ]
 APK_PATH = next((p for p in APK_PATHS if p.exists()), APK_PATHS[-1])
+# постоянная ссылка на свежий APK в GitHub Releases (dist/ не в репозитории, у нового пользователя локального файла нет)
+APK_RELEASE_URL = "https://github.com/F0RN1/assi-app/releases/latest/download/app-release.apk"
 
 
 @app.get("/apk")
 async def apk():
     """Свежий APK — чтобы ставить приложение на телефон без кабеля."""
     if not APK_PATH.exists():
-        raise HTTPException(404, "apk not built")
+        return RedirectResponse(APK_RELEASE_URL, status_code=302)
     return FileResponse(APK_PATH, filename="assi.apk", media_type="application/vnd.android.package-archive")
 
 
@@ -916,6 +918,9 @@ async def local_info(request: Request, token: str | None = None, t: str | None =
         kb = APK_PATH.stat().st_size // 1024
         when = datetime.datetime.fromtimestamp(APK_PATH.stat().st_mtime).strftime("%d.%m %H:%M")
         apk_note = f"{kb} КБ · собран {when}"
+    else:
+        apk_note = "APK — с GitHub Releases"
+    apk_href = "/apk" if APK_PATH.exists() else APK_RELEASE_URL
 
     lan = ""
     ips = lan_ips()
@@ -936,7 +941,7 @@ async def local_info(request: Request, token: str | None = None, t: str | None =
     <h1><span class="dot">◆</span> Assi Hub</h1>
     <p class="sub">мосты и токены · только этот компьютер</p>
   </div>
-  <a class="btn primary" href="/apk">{APK_ICON}скачать APK</a>
+  <a class="btn primary" href="{apk_href}" target="_blank" rel="noopener">{APK_ICON}скачать APK</a>
 </header>
 <div class="grid">{''.join(cards)}</div>
 <footer>
