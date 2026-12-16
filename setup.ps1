@@ -13,8 +13,8 @@
 param(
     [switch]$Autostart,
     [string]$Name = '',
-    # Неинтерактивный режим (для скриптов/ВМ): вариант доступа 1/2/3 и код.
-    [ValidateSet('', '1', '2', '3')][string]$Access = '',
+    # Неинтерактивный режим (для скриптов/ВМ): вариант доступа 2 (постоянный адрес) / 3 (свой домен) и код.
+    [ValidateSet('', '2', '3')][string]$Access = '',
     [string]$Invite = '',
     [string]$AddressName = '',
     [switch]$NoBrowser
@@ -24,7 +24,7 @@ param(
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 
 # Адрес регистратора (Cloudflare Worker из папки registrar/), без слэша на конце.
-# Пусто — постоянные адреса не предлагаются, останутся временные *.trycloudflare.com.
+# Пусто — постоянные адреса не предлагаются, наружу не выходим (только своя сеть).
 $RegistrarUrl = 'https://registrar.assi.pro'
 
 $ErrorActionPreference = 'Stop'
@@ -221,17 +221,15 @@ if (-not $cfg -or -not $cfg.token) {
     Say "настройка уже есть: имя $($cfg.name), порт $($cfg.port)"
 }
 
-# --- доступ снаружи: временный или постоянный ------------------------------
+# --- доступ снаружи: постоянный адрес или свой домен -----------------------
 if (-not $cfg.public_url -and -not $cfg.tunnel_token) {
     Say ""
     Say "Как открывать сервер с телефона (из любой сети):"
-    Say "  1) временный адрес *.trycloudflare.com — бесплатно, без аккаунта,"
-    Say "     но меняется при каждом запуске (код подключения тоже обновляется)"
     Say "  2) постоянный <имя>.assi.pro по пригласительному коду — адрес не меняется"
     Say "  3) свой домен — если cloudflared уже настроен на этот ПК"
     $pick = $Access
     if (-not $pick) {
-        do { $pick = (Read-Host "Выбор [1/2/3], Enter — временный").Trim() } while ($pick -notin @('', '1', '2', '3'))
+        do { $pick = (Read-Host "Выбор [2/3]").Trim() } while ($pick -notin @('2', '3'))
     } else {
         Say "вариант доступа: $pick"
     }

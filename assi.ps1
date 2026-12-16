@@ -111,24 +111,7 @@ function Start-Tunnel {
         }
     }
 
-    # Быстрый туннель: адрес бесплатный и без аккаунта, но меняется при каждом запуске.
-    Write-Host "поднимаю туннель…"
-    Remove-Item $tunnelLog -Force
-    Start-Process -FilePath $cf -ArgumentList 'tunnel', '--url', "http://127.0.0.1:$port", '--no-autoupdate' `
-        -WindowStyle Hidden -RedirectStandardOutput $tunnelLog -RedirectStandardError "$logs\tunnel.err.log"
-    for ($i = 0; $i -lt 40; $i++) {
-        Start-Sleep -Milliseconds 500
-        if (-not (Test-Path $tunnelLog)) { continue }
-        $m = Select-String -Path $tunnelLog -Pattern 'https://[a-z0-9-]+\.trycloudflare\.com' -AllMatches |
-            Select-Object -First 1
-        if ($m) {
-            $url = $m.Matches[0].Value
-            Save-StateUrl $url
-            Write-Host "адрес: $url"
-            return
-        }
-    }
-    Write-Host "туннель не ответил — смотри tunnel.log" -ForegroundColor Yellow
+    Write-Host "туннель не настроен (нет config.yml и tunnel_token) — сервер доступен только в своей сети" -ForegroundColor Yellow
 }
 
 function Start-Tray {
