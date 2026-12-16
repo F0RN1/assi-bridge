@@ -34,7 +34,7 @@ Set-Location $root
 $state = Join-Path $root 'bridge.json'
 
 # DPAPI-хелпер: секреты в bridge.json хранятся зашифрованными
-. (Join-Path $root 'shared\secret.ps1')
+. (Join-Path $root 'secret.ps1')
 function Save-BridgeState($c) {
     $copy = $c | ConvertTo-Json -Depth 8 | ConvertFrom-Json
     foreach ($k in @('token', 'tunnel_token', 'password')) {

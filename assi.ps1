@@ -11,7 +11,7 @@ param(
 
 $ErrorActionPreference = 'SilentlyContinue'
 $root = $PSScriptRoot
-. (Join-Path $root 'shared\secret.ps1')
+. (Join-Path $root 'secret.ps1')
 $py = Join-Path $root '.venv\Scripts\python.exe'
 $pyw = Join-Path $root '.venv\Scripts\pythonw.exe'
 $state = Join-Path $root 'bridge.json'
