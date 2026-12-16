@@ -33,6 +33,17 @@ Set-Location $root
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $state = Join-Path $root 'bridge.json'
 
+# DPAPI-хелпер: секреты в bridge.json хранятся зашифрованными
+. (Join-Path $root 'shared\secret.ps1')
+function Save-BridgeState($c) {
+    $copy = $c | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+    foreach ($k in @('token', 'tunnel_token', 'password')) {
+        $v = $copy.$k
+        if ($v) { $copy | Add-Member -Force $k (ConvertTo-Dpapi ([string]$v)) }
+    }
+    [IO.File]::WriteAllText($state, ($copy | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding $false))
+}
+
 function Say($msg) { Write-Host $msg }
 function Fail($msg) { Write-Host "ошибка: $msg" -ForegroundColor Red; exit 1 }
 
@@ -215,7 +226,7 @@ if (-not $cfg -or -not $cfg.token) {
         public_url = ''
         created    = (Get-Date -Format 'yyyy-MM-dd HH:mm')
     }
-    [IO.File]::WriteAllText($state, ($cfg | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding $false))
+    Save-BridgeState $cfg
     Say "имя: $Name · порт: $port"
 } else {
     Say "настройка уже есть: имя $($cfg.name), порт $($cfg.port)"
@@ -247,7 +258,7 @@ if (-not $cfg.public_url -and -not $cfg.tunnel_token) {
             if ($res -and $res.ok) {
                 $cfg | Add-Member -Force public_url ("https://" + $nm + ".assi.pro")
                 if ($res.token) { $cfg | Add-Member -Force tunnel_token $res.token }
-                [IO.File]::WriteAllText($state, ($cfg | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding $false))
+                Save-BridgeState $cfg
                 Say "постоянный адрес: https://$nm.assi.pro"
                 break
             }
@@ -285,7 +296,8 @@ if (-not $url) {
         Select-Object -First 1).IPAddress
     if ($lan) { $url = "http://${lan}:$($cfg.port)" }
 }
-$code = if ($url) { "$url/?token=$($cfg.token)" } else { "http://127.0.0.1:$($cfg.port)/?token=$($cfg.token)" }
+$plainToken = ConvertFrom-Dpapi ([string]$cfg.token)
+$code = if ($url) { "$url/#token=$plainToken" } else { "http://127.0.0.1:$($cfg.port)/#token=$plainToken" }
 
 $code | Set-Clipboard -ErrorAction SilentlyContinue
 $code | Out-File (Join-Path $root 'connect.txt') -Encoding UTF8

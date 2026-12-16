@@ -7,6 +7,8 @@ from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadF
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+import dpapi
+
 ROOT = Path(__file__).parent
 # Все журналы — в bridge\logs\ (создаётся при старте).
 LOGS = ROOT / "logs"
@@ -31,11 +33,29 @@ WORKDIR = str(Path.home())
 POWER_ACTIONS = [a.strip() for a in
                  os.environ.get("ASSI_POWER_ACTIONS", "wake,sleep,lock").split(",") if a.strip()]
 
-state = json.loads(STATE.read_text("utf-8-sig")) if STATE.exists() else {}
+SECRET_KEYS = ("token", "tunnel_token", "password")
+
+
+def _state_load() -> dict:
+    d = json.loads(STATE.read_text("utf-8-sig")) if STATE.exists() else {}
+    for k in SECRET_KEYS:
+        if isinstance(d.get(k), str) and d[k]:
+            d[k] = dpapi.unprotect(d[k])
+    return d
 
 
 def save_state():
-    STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2), "utf-8")
+    """На диск секреты (token, tunnel_token, password) пишутся зашифрованными через DPAPI."""
+    data = dict(state)
+    for k in SECRET_KEYS:
+        if isinstance(data.get(k), str) and data[k]:
+            data[k] = dpapi.protect(data[k])
+    tmp = STATE.with_name(STATE.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+    tmp.replace(STATE)
+
+
+state = _state_load()
 
 if "token" not in state:
     state["token"] = secrets.token_urlsafe(18)
@@ -163,13 +183,47 @@ def journal(request: Request, who: str, action: str, detail: str = "") -> None:
         pass
 
 
+COOKIE_NAME = "assi_token"
+COOKIE_AGE = 60 * 60 * 24 * 30   # 30 дней
+
+
+@app.post("/api/auth")
+async def auth_exchange(request: Request):
+    """Обмен токена на HttpOnly cookie. Токен не живёт в URL: страница шлёт его один раз
+    (из фрагмента #token=), получает cookie и чистит адресную строку."""
+    ip = _ip(request)
+    left = _auth_blocked(ip)
+    if left:
+        raise HTTPException(429, f"слишком много попыток, подожди {left} с")
+    t = ""
+    try:
+        body = await request.json()
+        if isinstance(body, dict):
+            t = str(body.get("token") or "")
+    except Exception:
+        pass
+    t = (t or request.headers.get("X-Bridge-Token") or "").strip().strip(" \t\r\n\"'`«»")
+    if "token=" in t:
+        t = t[t.index("token=") + 6:].split("&")[0]
+    if not t or t != TOKEN:
+        blocked = _auth_failed(ip)
+        logc_local(f"401 /api/auth ip={ip}" + (" AUTH_BLOCK" if blocked else ""))
+        raise HTTPException(401, "bad token")
+    _auth_ok(ip)
+    resp = JSONResponse({"ok": True, "owner": OWNER})
+    secure = (request.headers.get("x-forwarded-proto") == "https") or request.url.scheme == "https"
+    resp.set_cookie(COOKIE_NAME, TOKEN, max_age=COOKIE_AGE, path="/",
+                    httponly=True, samesite="lax", secure=secure)
+    return resp
+
+
 def auth(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")) -> dict:
     ip = _ip(request)
     left = _auth_blocked(ip)
     if left:
         logc_local(f"429 {request.url.path} ip={ip} blocked={left}s")
         raise HTTPException(429, f"слишком много попыток, подожди {left} с")
-    t = (token or request.query_params.get("token") or "").strip()
+    t = (token or request.query_params.get("token") or request.cookies.get(COOKIE_NAME) or "").strip()
     if "token=" in t:
         t = t[t.index("token=") + 6:].split("&")[0]
     t = t.strip(" \t\r\n\"'`«»")
@@ -457,7 +511,8 @@ STREAM_EVENTS = [
 @app.get("/api/stream")
 async def stream(request: Request, t: str | None = None):
     """Прокси SSE от OpenCode: телефон видит ответ по мере генерации."""
-    if t != TOKEN:
+    given = (t or request.cookies.get(COOKIE_NAME) or "").strip().strip(" \t\r\n\"'`«»")
+    if not given or not secrets.compare_digest(given, TOKEN):
         raise HTTPException(401, "bad token")
     sid = await ensure_session()
 
@@ -939,6 +994,9 @@ def hub_instances() -> list[dict]:
             st = json.loads(p.read_text("utf-8-sig"))
         except Exception:
             continue
+        for k in SECRET_KEYS:
+            if isinstance(st.get(k), str) and st[k]:
+                st[k] = dpapi.unprotect(st[k])
         name = "assi" if p.name == "bridge.json" else p.stem.split("-", 1)[1]
         found.append({"name": name, "st": st})
     found.sort(key=lambda x: (x["name"] != INSTANCE, x["name"]))
@@ -951,7 +1009,8 @@ def _is_owner_request(request: Request, token: str | None = None,
     host = request.client.host if request.client else ""
     if host in ("127.0.0.1", "::1", "localhost"):
         return True
-    given = token or t or request.query_params.get("token") or request.query_params.get("t") or ""
+    given = (token or t or request.query_params.get("token") or request.query_params.get("t")
+             or request.cookies.get(COOKIE_NAME) or "")
     return bool(given) and secrets.compare_digest(given, TOKEN)
 
 
@@ -971,8 +1030,8 @@ async def local_info(request: Request, token: str | None = None, t: str | None =
         pub = (st.get("public_url") or "").rstrip("/")
         port = st.get("port") or (8787 if item["name"] == "assi" else "")
         tok = st.get("token") or ""
-        link = f"{pub}/?token={tok}" if pub and tok else ""
-        code = link or (f"http://127.0.0.1:{port}/?token={tok}" if tok else "")
+        link = f"{pub}/#token={tok}" if pub and tok else ""
+        code = link or (f"http://127.0.0.1:{port}/#token={tok}" if tok else "")
         alive = False
         if port:
             try:
@@ -1053,7 +1112,14 @@ async def local_info(request: Request, token: str | None = None, t: str | None =
   <b>Наружу:</b> через cloudflared-туннель, домены вида https://assi.assi.pro.
 </footer>
 </div><div id="toast" class="toast"></div>
-<script>{HUB_JS}</script></body></html>"""
+<script>{HUB_JS}</script>
+<script>
+if (location.hash.indexOf('token=') >= 0) {{
+  var _t = location.hash.slice(location.hash.indexOf('token=') + 6).split('&')[0];
+  fetch('/api/auth', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{token:_t}})}})
+    .then(function(r){{ if (r.ok) location.replace(location.pathname); }});
+}}
+</script></body></html>"""
     return HTMLResponse(html_page)
 
 

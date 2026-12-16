@@ -29,10 +29,12 @@ def state_file() -> Path:
     raise SystemExit("не нашёл bridge.json рядом со скриптом")
 
 
+import dpapi
+
 STATE = state_file()
 CFG = json.loads(STATE.read_text("utf-8"))
 BASE = f"http://127.0.0.1:{CFG.get('port', 8787)}"
-TOKEN = CFG["token"]
+TOKEN = dpapi.unprotect(CFG["token"])
 
 
 def pick_file() -> str:

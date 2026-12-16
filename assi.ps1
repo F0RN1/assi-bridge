@@ -11,6 +11,7 @@ param(
 
 $ErrorActionPreference = 'SilentlyContinue'
 $root = $PSScriptRoot
+. (Join-Path $root 'shared\secret.ps1')
 $py = Join-Path $root '.venv\Scripts\python.exe'
 $pyw = Join-Path $root '.venv\Scripts\pythonw.exe'
 $state = Join-Path $root 'bridge.json'
@@ -57,9 +58,9 @@ function Save-StateUrl([string]$url) {
         $j | Add-Member -Force public_url $url
         [IO.File]::WriteAllText($state, ($j | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding $false))
         # connect.txt тоже обновляем: иначе на телефон вставляют адрес, который уже умер
-        $tok = $j.token
+        $tok = ConvertFrom-Dpapi ([string]$j.token)
         if ($tok) {
-            $code = ($url.TrimEnd('/')) + '/?token=' + $tok
+            $code = ($url.TrimEnd('/')) + '/#token=' + $tok
             $txt = Join-Path $root 'connect.txt'
             [IO.File]::WriteAllText($txt, $code + "`r`n", (New-Object System.Text.UTF8Encoding $true))
         }
@@ -102,9 +103,10 @@ function Start-Tunnel {
     # Постоянный адрес от регистратора: cloudflared поднимается по токену туннеля.
     if (Test-Path $state) {
         $st = Get-Content $state -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($st.tunnel_token) {
+        $tt = ConvertFrom-Dpapi ([string]$st.tunnel_token)
+        if ($tt) {
             Write-Host "поднимаю туннель (постоянный адрес)…"
-            Start-Process -FilePath $cf -ArgumentList 'tunnel', '--no-autoupdate', 'run', '--token', $st.tunnel_token `
+            Start-Process -FilePath $cf -ArgumentList 'tunnel', '--no-autoupdate', 'run', '--token', $tt `
                 -WindowStyle Hidden -RedirectStandardOutput "$logs\tunnel.log" -RedirectStandardError "$logs\tunnel.err.log"
             if ($st.public_url) { Write-Host "адрес: $($st.public_url)" }
             return

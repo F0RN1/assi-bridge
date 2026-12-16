@@ -393,8 +393,27 @@
 
 <script>
 const $ = id => document.getElementById(id);
-let token = localStorage.getItem('token') || new URLSearchParams(location.search).get('token') || '';
-if (new URLSearchParams(location.search).get('token')) localStorage.setItem('token', token);
+function _urlToken() {
+  const s = (location.hash || '') + '&' + (location.search || '');
+  const m = s.match(/[#?&]token=([^&]+)/);
+  return m ? decodeURIComponent(m[1]) : '';
+}
+let _urlTok = _urlToken();
+let token = localStorage.getItem('token') || _urlTok || '';
+if (_urlTok) {
+  localStorage.setItem('token', _urlTok);
+  history.replaceState(null, '', location.pathname);   // токен не остаётся в адресной строке
+}
+let cookieOk = false;
+/* обмен токена на HttpOnly cookie: дальше стрим/скачивания/картинки идут без ?token= в URL */
+async function exchangeCookie() {
+  if (!token) return false;
+  try {
+    const r = await fetch('/api/auth', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
+    cookieOk = r.ok;
+  } catch (e) { cookieOk = false; }
+  return cookieOk;
+}
 let pendingFiles = [];
 let nodes = [];
 let busy = false;
@@ -428,7 +447,7 @@ async function startWithToken(value) {
   // вставили код подключения целиком (https://адрес/?token=…) — переходим на этот сервер
   const m = raw.match(/^(https?:\/\/[^\s/]+)/i);
   if (m && m[1].replace(/\/$/, '') !== location.origin) {
-    location.href = m[1].replace(/\/$/, '') + '/?token=' + encodeURIComponent(cleanToken(raw));
+    location.href = m[1].replace(/\/$/, '') + '/#token=' + encodeURIComponent(cleanToken(raw));
     return;
   }
   token = cleanToken(value);
@@ -451,6 +470,7 @@ async function startWithToken(value) {
     showSetup(false);
     nodes = [];
     $('log').innerHTML = '';
+    await exchangeCookie();
     refresh(); loadSessions(); openStream();
   } catch (e) {
     if (msg) msg.textContent = 'не удалось проверить: ' + (e.message || e);
@@ -509,7 +529,7 @@ const IMG = /\.(png|jpe?g|webp|gif|heic)$/i;
 
 function fileEl(path) {
   const name = path.split(/[\\/]/).pop();
-  const url = '/api/file?t=' + encodeURIComponent(token) + '&path=' + encodeURIComponent(path);
+  const url = '/api/file?path=' + encodeURIComponent(path) + (cookieOk ? '' : '&t=' + encodeURIComponent(token));
   if (IMG.test(name)) {
     const a = document.createElement('a');
     a.href = url; a.target = '_blank'; a.rel = 'noopener';
@@ -739,7 +759,7 @@ let esrc = null, lastEvt = Date.now();
 
 function openStream() {
   if (esrc || !token) return;
-  try { esrc = new EventSource('/api/stream?t=' + encodeURIComponent(token)); }
+  try { esrc = new EventSource('/api/stream' + (cookieOk ? '' : '?t=' + encodeURIComponent(token))); }
   catch (_) { esrc = null; return; }
   esrc.onmessage = ev => {
     lastEvt = Date.now();
@@ -990,7 +1010,7 @@ function fsRow(e) {
 function fsDownload(path, name) {
   if (!token) return;
   setStat('качаю…', true);
-  const url = '/api/fs/download?t=' + encodeURIComponent(token) + '&path=' + encodeURIComponent(path);
+  const url = '/api/fs/download?path=' + encodeURIComponent(path) + (cookieOk ? '' : '&t=' + encodeURIComponent(token));
   const base = name || path.split(/[\\/]/).pop() || 'file';
   const abs = location.origin + url;   // DownloadManager требует абсолютный http(s)
   if (window.AssiNative && AssiNative.download) {
@@ -1296,7 +1316,7 @@ async function pollShare() {
   try {
     const r = await api('/api/share');
     for (const it of r.items || []) {
-      const abs = location.origin + '/api/share/' + it.id + '?t=' + encodeURIComponent(token);
+      const abs = location.origin + '/api/share/' + it.id + (cookieOk ? '' : '?t=' + encodeURIComponent(token));
       try { AssiNative.download(abs, it.name); } catch (_) {}
       toast('Файл доставлен: ' + it.name + (it.size_text ? ' · ' + it.size_text : ''));
       setTimeout(() => api('/api/share/' + it.id + '/ack', { method: 'POST' }).catch(() => {}), 4000);
@@ -1320,7 +1340,7 @@ async function checkOwner() {
   } catch (_) {}
 }
 
-if (token) { refresh(); openStream(); loadSessions(); checkOwner(); }
+if (token) { (async () => { await exchangeCookie(); refresh(); openStream(); loadSessions(); checkOwner(); })(); }
 setInterval(() => { if (token) refresh(); }, 2000);
 setInterval(() => { if (token && !document.hidden) loadSessions(); }, 15000);
 setInterval(() => {
