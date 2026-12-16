@@ -103,7 +103,72 @@ async def ensure_session() -> str:
 app = FastAPI(title="Bridge")
 
 
-def auth(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")) -> None:
+# --- доступ, защита от перебора токена и журнал действий --------------------
+import threading
+
+ACCESS_LOG = LOGS / (f"access{'' if INSTANCE == 'assi' else '-' + INSTANCE}.log")
+_AUTH_LOCK = threading.Lock()
+_AUTH_FAILS: dict[str, list] = {}   # ip -> [count, window_start, blocked_until]
+AUTH_MAX_FAILS = 10
+AUTH_WINDOW = 600      # окно подсчёта неудач, сек
+AUTH_BLOCK = 900       # блокировка после перебора, сек
+
+
+def _ip(request: Request) -> str:
+    return request.client.host if request.client else "?"
+
+
+def _auth_blocked(ip: str) -> int:
+    """Сколько секунд ещё заблокирован (0 — не заблокирован)."""
+    now = time.time()
+    with _AUTH_LOCK:
+        rec = _AUTH_FAILS.get(ip)
+        if not rec:
+            return 0
+        if rec[2] > now:
+            return int(rec[2] - now)
+        if now - rec[1] > AUTH_WINDOW:
+            _AUTH_FAILS.pop(ip, None)
+        return 0
+
+
+def _auth_failed(ip: str) -> bool:
+    """Учесть неудачу; True — после неё IP заблокирован."""
+    now = time.time()
+    with _AUTH_LOCK:
+        rec = _AUTH_FAILS.get(ip)
+        if not rec or now - rec[1] > AUTH_WINDOW:
+            rec = [0, now, 0]
+        rec[0] += 1
+        if rec[0] >= AUTH_MAX_FAILS:
+            rec[2] = now + AUTH_BLOCK
+        _AUTH_FAILS[ip] = rec
+        return rec[2] > now
+
+
+def _auth_ok(ip: str) -> None:
+    with _AUTH_LOCK:
+        _AUTH_FAILS.pop(ip, None)
+
+
+def journal(request: Request, who: str, action: str, detail: str = "") -> None:
+    """Журнал действий: кто, откуда, что сделал (без секретов)."""
+    line = "%s %-10s ip=%-15s %s%s\n" % (
+        datetime.datetime.now().isoformat(timespec="seconds"), who, _ip(request), action,
+        (" " + detail[:200]) if detail else "")
+    try:
+        with ACCESS_LOG.open("a", encoding="utf-8") as f:
+            f.write(line)
+    except OSError:
+        pass
+
+
+def auth(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")) -> dict:
+    ip = _ip(request)
+    left = _auth_blocked(ip)
+    if left:
+        logc_local(f"429 {request.url.path} ip={ip} blocked={left}s")
+        raise HTTPException(429, f"слишком много попыток, подожди {left} с")
     t = (token or request.query_params.get("token") or "").strip()
     if "token=" in t:
         t = t[t.index("token=") + 6:].split("&")[0]
@@ -111,14 +176,39 @@ def auth(request: Request, token: str | None = Header(default=None, alias="X-Bri
     if t != TOKEN:
         ua = request.headers.get("user-agent", "")[:60]
         got = (t or "")[:6] + "…" if t else "пусто"
-        logc_local(f"401 {request.url.path} ip={request.client.host if request.client else '?'} ua={ua} token={got} len={len(t or '')}")
+        blocked = _auth_failed(ip)
+        logc_local(f"401 {request.url.path} ip={ip} ua={ua} token={got} len={len(t or '')}" + (" AUTH_BLOCK" if blocked else ""))
         raise HTTPException(401, "bad token")
+    _auth_ok(ip)
+    principal = {"who": "owner", "name": "owner", "owner": True}
+    try:
+        request.state.principal = principal
+    except Exception:
+        pass
+    return principal
 
 
-def owner_only() -> None:
-    """Всё, что трогает компьютер владельца, — только для экземпляра "assi"."""
+def owner_only(principal: dict | None = None) -> None:
+    """Всё, что трогает компьютер владельца, — только владелец (экземпляр "assi" и его токен)."""
+    if principal is not None and not principal.get("owner"):
+        raise HTTPException(403, "доступно только владельцу")
     if not OWNER:
         raise HTTPException(403, "гостевой режим: доступ к компьютеру закрыт")
+
+
+@app.middleware("http")
+async def _journal_mw(request: Request, call_next):
+    """Пишет в журнал действий каждый успешный запрос с опознанным токеном (кроме шумного опроса)."""
+    response = await call_next(request)
+    p = getattr(request.state, "principal", None)
+    noisy = ("/api/ping", "/api/stream", "/api/history", "/api/sessions", "/api/server",
+             "/api/clientlog", "/api/wol-info")
+    if p and request.url.path not in noisy:
+        try:
+            journal(request, p.get("who") or "?", f"{request.method} {request.url.path} -> {response.status_code}")
+        except Exception:
+            pass
+    return response
 
 
 @app.get("/api/ping")
@@ -145,8 +235,8 @@ def _spawn_assi(action: str, delay: int = 2) -> None:
 def server_status(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
     """Состояние сервера для экрана «Сервер» в приложении.
     Синхронная функция: внутри вызывается tasklist, а он не должен держать event loop."""
-    auth(request, token)
-    owner_only()
+    p = auth(request, token)
+    owner_only(p)
     up = int(time.time() - STARTED)
     return {"ok": True, "instance": INSTANCE, "name": state.get("name") or INSTANCE,
             "public_url": (state.get("public_url") or "").rstrip("/"), "port": BIND[1],
@@ -213,8 +303,8 @@ def send_wol(mac: str = WOL_MAC) -> bool:
 @app.get("/api/wol-info")
 async def wol_info(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
     """MAC ноута и broadcast-адреса — приложение шлёт magic packet само, когда сервер спит."""
-    auth(request, token)
-    owner_only()
+    p = auth(request, token)
+    owner_only(p)
     bcasts = ["255.255.255.255"]
     try:
         for ip in lan_ips():
@@ -230,8 +320,8 @@ async def wol_info(request: Request, token: str | None = Header(default=None, al
 @app.post("/api/power")
 async def power(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
     """Действия: shutdown / reboot / sleep / lock / wake (magic packet)."""
-    auth(request, token)
-    owner_only()
+    p = auth(request, token)
+    owner_only(p)
     body = await request.json()
     action = body.get("action")
     if action not in POWER_ACTIONS:
@@ -286,7 +376,9 @@ async def clientlog(request: Request, token: str | None = Header(default=None, a
 
 
 @app.get("/api/clientlog")
-async def clientlog_read(token: str | None = Header(default=None, alias="X-Bridge-Token")):
+async def clientlog_read(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    p = auth(request, token)
+    owner_only(p)
     return {"log": CLIENT_LOG.read_text(encoding="utf-8")[-4000:] if CLIENT_LOG.exists() else ""}
 
 
@@ -524,8 +616,8 @@ async def fs_list(request: Request, path: str = "",
                   token: str | None = Header(default=None, alias="X-Bridge-Token"),
                   t: str | None = None):
     """Проводник по компьютеру: без path — список дисков и быстрых папок."""
-    auth(request, token or t)
-    owner_only()
+    p = auth(request, token or t)
+    owner_only(p)
     if not path.strip():
         entries = []
         if os.name == "nt":
@@ -575,8 +667,8 @@ async def fs_list(request: Request, path: str = "",
 async def fs_download(request: Request, path: str, t: str | None = None,
                       token: str | None = Header(default=None, alias="X-Bridge-Token")):
     """Отдаёт файл с ПК на телефон (токен можно ?t= — так скачивает DownloadManager в приложении)."""
-    auth(request, token or t)
-    owner_only()
+    p = auth(request, token or t)
+    owner_only(p)
     p = _fs_guard(path)
     if not p.is_file():
         raise HTTPException(404, "нет файла")
@@ -588,8 +680,8 @@ async def fs_download(request: Request, path: str, t: str | None = None,
 async def fs_upload(request: Request, path: str, file: UploadFile = File(...),
                     t: str | None = None, token: str | None = Header(default=None, alias="X-Bridge-Token")):
     """Кладёт файл с телефона прямо в выбранную папку компьютера — без участия агента."""
-    auth(request, token or t)
-    owner_only()
+    p = auth(request, token or t)
+    owner_only(p)
     dest = _fs_guard(path)
     if not dest.is_dir():
         raise HTTPException(404, "нет такой папки")
@@ -612,8 +704,8 @@ async def fs_upload(request: Request, path: str, file: UploadFile = File(...),
 async def share_add(request: Request, file: UploadFile = File(...),
                     token: str | None = Header(default=None, alias="X-Bridge-Token")):
     """Компьютер → телефон: файл кладётся в очередь, приложение забирает его само."""
-    auth(request, token)
-    owner_only()
+    p = auth(request, token)
+    owner_only(p)
     SHARE_DIR.mkdir(parents=True, exist_ok=True)
     sid = uuid.uuid4().hex[:12]
     name = Path(file.filename or "file").name
@@ -630,8 +722,8 @@ async def share_add(request: Request, file: UploadFile = File(...),
 @app.get("/api/share")
 async def share_list(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token"),
                      t: str | None = None):
-    auth(request, token or t)
-    owner_only()
+    p = auth(request, token or t)
+    owner_only(p)
     items = [it for it in state.get("share", []) if (SHARE_DIR / f"{it['id']}__{it['name']}").exists()]
     return {"items": items}
 
@@ -639,8 +731,8 @@ async def share_list(request: Request, token: str | None = Header(default=None, 
 @app.get("/api/share/{sid}")
 async def share_get(sid: str, request: Request, t: str | None = None,
                     token: str | None = Header(default=None, alias="X-Bridge-Token")):
-    auth(request, token or t)
-    owner_only()
+    p = auth(request, token or t)
+    owner_only(p)
     for it in state.get("share", []):
         if it["id"] == sid:
             p = SHARE_DIR / f"{sid}__{it['name']}"
@@ -653,8 +745,8 @@ async def share_get(sid: str, request: Request, t: str | None = None,
 @app.post("/api/share/{sid}/ack")
 async def share_ack(sid: str, request: Request,
                     token: str | None = Header(default=None, alias="X-Bridge-Token")):
-    auth(request, token)
-    owner_only()
+    p = auth(request, token)
+    owner_only(p)
     kept = []
     for it in state.get("share", []):
         if it["id"] == sid:
@@ -922,6 +1014,16 @@ async def local_info(request: Request, token: str | None = None, t: str | None =
         apk_note = "APK — с GitHub Releases"
     apk_href = "/apk" if APK_PATH.exists() else APK_RELEASE_URL
 
+    journal_tail = ""
+    try:
+        if ACCESS_LOG.exists():
+            journal_tail = "\n".join(ACCESS_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-40:])
+    except OSError:
+        journal_tail = ""
+    journal_html = ('<div style="margin:22px 0 0"><b style="font:600 13px/1 var(--mono)">Журнал действий</b>'
+                    '<pre style="margin:8px 0 0;white-space:pre-wrap;font:12px/1.45 var(--mono);color:var(--muted);'
+                    'max-height:320px;overflow:auto">' + escape(journal_tail or "пусто") + '</pre></div>')
+
     lan = ""
     ips = lan_ips()
     for pref in ("192.168.", "10.", "172."):
@@ -944,6 +1046,7 @@ async def local_info(request: Request, token: str | None = None, t: str | None =
   <a class="btn primary" href="{apk_href}" target="_blank" rel="noopener">{APK_ICON}скачать APK</a>
 </header>
 <div class="grid">{''.join(cards)}</div>
+{journal_html}
 <footer>
   <b>Приложение:</b> адрес — строка «адрес сервера», токен — кнопкой «копировать». {apk_note}<br>
   <b>Та же сеть без туннеля:</b> {f'http://{escape(lan)}:{BIND[1]} — если телефон в одном Wi-Fi с ноутом.' if lan else 'нет сетевого адреса.'}<br>
