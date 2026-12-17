@@ -6,6 +6,7 @@ import httpx
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
 import dpapi
 
@@ -1074,6 +1075,122 @@ async def fs_upload(request: Request, path: str, file: UploadFile = File(...),
         raise HTTPException(403, "нет доступа к папке")
     return {"ok": True, "name": target.name, "path": str(target),
             "size": target.stat().st_size, "size_text": _human_size(target.stat().st_size)}
+
+
+@app.get("/api/fs/archive")
+async def fs_archive(request: Request, path: str, t: str | None = None,
+                     token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    """Папка (или файл) с ПК одним архивом .zip на телефон."""
+    p = auth(request, token or t)
+    owner_only(p)
+    src = _fs_guard(path)
+    if not src.exists():
+        raise HTTPException(404, "нет такого пути")
+    if src.is_file():
+        return FileResponse(src, media_type=MEDIA.get(src.suffix.lower()),
+                            filename=src.name, headers={"X-Content-Type-Options": "nosniff"})
+    if not src.is_dir():
+        raise HTTPException(404, "нет такой папки")
+    fd, tmp_name = tempfile.mkstemp(prefix="assi-", suffix=".zip", dir=str(LOGS))
+    os.close(fd)
+    tmp = Path(tmp_name)
+
+    def pack() -> None:
+        total = 0
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as z:
+            base = src.parent
+            for root, dirs, files in os.walk(src):
+                dirs[:] = [d for d in dirs if d not in ("$Recycle.Bin", "System Volume Information")]
+                rel_dir = Path(root).relative_to(base)
+                z.writestr(str(rel_dir).replace("\\", "/") + "/", "")
+                for fn in files:
+                    fp = Path(root) / fn
+                    try:
+                        if fp.is_symlink() or not fp.is_file():
+                            continue
+                        size = fp.stat().st_size
+                        if total + size > 2 * 1024 ** 3:
+                            raise HTTPException(413, "архив больше 2 ГБ")
+                        z.write(fp, str(fp.relative_to(base)).replace("\\", "/"))
+                        total += size
+                    except (PermissionError, OSError):
+                        continue
+
+    try:
+        await asyncio.to_thread(pack)
+    except HTTPException:
+        tmp.unlink(missing_ok=True)
+        raise
+    except Exception as e:
+        tmp.unlink(missing_ok=True)
+        raise HTTPException(500, f"не удалось собрать архив: {e}")
+    return FileResponse(tmp, media_type="application/zip", filename=f"{src.name}.zip",
+                        headers={"X-Content-Type-Options": "nosniff"},
+                        background=BackgroundTask(lambda: tmp.unlink(missing_ok=True)))
+
+
+# ---------- буфер обмена ПК и скриншот ----------
+
+def _run_ps(cmd: str, stdin_text: str | None = None, timeout: float = 15) -> tuple[int, str, str]:
+    """Запуск PowerShell (STA нужен для буфера обмена и WinForms)."""
+    ps = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                      "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    r = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", cmd],
+                       input=stdin_text, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=timeout, creationflags=0x08000000)
+    return r.returncode, r.stdout, r.stderr
+
+
+@app.get("/api/clipboard")
+async def clipboard_get(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    """Текст из буфера обмена компьютера."""
+    p = auth(request, token)
+    owner_only(p)
+    code, out, err = await asyncio.to_thread(
+        _run_ps, "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw")
+    if code != 0:
+        raise HTTPException(502, (err or "буфер обмена недоступен").strip()[:200])
+    return {"ok": True, "text": out[:-1] if out.endswith("\n") else out}
+
+
+@app.post("/api/clipboard")
+async def clipboard_set(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    """Положить текст в буфер обмена компьютера."""
+    p = auth(request, token)
+    owner_only(p)
+    body = await request.json()
+    text = str(body.get("text") or "")
+    if len(text) > 200_000:
+        raise HTTPException(413, "слишком большой текст")
+    cmd = ("[Console]::InputEncoding=[Text.Encoding]::UTF8; $t=[Console]::In.ReadToEnd(); "
+           "Set-Clipboard -Value $t")
+    code, out, err = await asyncio.to_thread(_run_ps, cmd, text, 15.0)
+    if code != 0:
+        raise HTTPException(502, (err or "буфер обмена недоступен").strip()[:200])
+    return {"ok": True, "len": len(text)}
+
+
+SHOTS_DIR = LOGS / "shots"
+
+
+@app.post("/api/screenshot")
+async def screenshot(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    """Снимок экрана компьютера по кнопке с телефона."""
+    p = auth(request, token)
+    owner_only(p)
+    SHOTS_DIR.mkdir(parents=True, exist_ok=True)
+    name = "shot-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + ".png"
+    path = SHOTS_DIR / name
+    cmd = ("Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+           "$b=[System.Windows.Forms.SystemInformation]::VirtualScreen; "
+           "$bmp=New-Object System.Drawing.Bitmap $b.Width,$b.Height; "
+           "$g=[System.Drawing.Graphics]::FromImage($bmp); "
+           "$g.CopyFromScreen($b.Left,$b.Top,0,0,$bmp.Size); $g.Dispose(); "
+           f"$bmp.Save('{path}',[System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()")
+    code, out, err = await asyncio.to_thread(_run_ps, cmd, None, 20.0)
+    if code != 0 or not path.exists():
+        raise HTTPException(502, (err or "не удалось снять экран").strip()[:200])
+    return {"ok": True, "path": str(path), "name": name, "size": path.stat().st_size}
 
 
 @app.post("/api/share")

@@ -306,6 +306,18 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 11-2.3-5.6"/><path d="M20 4v5h-5"/></svg>
       Перезагрузить
     </div>
+    <div class="row" data-act="clipget">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="3" width="8" height="4" rx="1.5"/><path d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h12a2 2 0 002-2V7a2 2 0 00-2-2h-2"/><path d="M9 12h6M9 16h4"/></svg>
+      Буфер ПК → телефон
+    </div>
+    <div class="row" data-act="clipset">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="3" width="8" height="4" rx="1.5"/><path d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h12a2 2 0 002-2V7a2 2 0 00-2-2h-2"/><path d="M12 11v6M9 14l3 3 3-3"/></svg>
+      Телефон → буфер ПК
+    </div>
+    <div class="row" data-act="screenshot">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8a2 2 0 012-2h2l1.5-2h5L16 6h2a2 2 0 012 2v9a2 2 0 01-2 2H6a2 2 0 01-2-2z"/><circle cx="12" cy="12.5" r="3.2"/></svg>
+      Скриншот ПК
+    </div>
     <div class="row danger" data-act="shutdown">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5"/></svg>
       Выключить
@@ -1068,6 +1080,11 @@ function fsRow(e) {
   row.append(ic, nn);
   if (e.dir) {
     row.onclick = () => fsLoad(e.path);
+    const zip = document.createElement('button');
+    zip.className = 'dl'; zip.title = 'скачать папку архивом .zip';
+    zip.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 11l5 5 5-5"/><path d="M5 20h14"/></svg>';
+    zip.onclick = ev => { ev.stopPropagation(); fsArchive(e.path, e.name + '.zip'); };
+    row.append(zip);
   } else {
     const dl = document.createElement('button');
     dl.className = 'dl'; dl.title = 'скачать на телефон';
@@ -1079,11 +1096,16 @@ function fsRow(e) {
   return row;
 }
 
-function fsDownload(path, name) {
+function fsDownload(path, name, urlOverride) {
   if (!token) return;
   setStat('качаю…', true);
-  const url = '/api/fs/download?path=' + encodeURIComponent(path) + (cookieOk ? '' : '&t=' + encodeURIComponent(token));
+  const url = urlOverride || ('/api/fs/download?path=' + encodeURIComponent(path) + (cookieOk ? '' : '&t=' + encodeURIComponent(token)));
   const base = name || path.split(/[\\/]/).pop() || 'file';
+  fsSaveBlob(url, base);
+  setTimeout(() => setStat('ждёт', false), 1500);
+}
+
+function fsSaveBlob(url, base) {
   const abs = location.origin + url;   // DownloadManager требует абсолютный http(s)
   if (window.AssiNative && AssiNative.download) {
     try { AssiNative.download(abs, base); logc('dl: ' + base); }
@@ -1092,6 +1114,13 @@ function fsDownload(path, name) {
     logc('dl web: ' + base);
     location.href = url;
   }
+}
+
+function fsArchive(path, name) {
+  if (!token) return;
+  setStat('собираю архив…', true);
+  const url = '/api/fs/archive?path=' + encodeURIComponent(path) + (cookieOk ? '' : '&t=' + encodeURIComponent(token));
+  fsSaveBlob(url, name || (path.split(/[\\/]/).pop() + '.zip'));
   setTimeout(() => setStat('ждёт', false), 1500);
 }
 
@@ -1251,6 +1280,53 @@ async function wakeWait() {
   setStat('ждёт', false);
 }
 
+/* буфер обмена ПК <-> телефон и скриншот ПК */
+async function clipGet() {
+  setStat('читаю буфер ПК…', true);
+  try {
+    const r = await api('/api/clipboard');
+    const txt = r.text || '';
+    if (!txt) { toast('Буфер ПК пуст'); setStat('ждёт', false); return; }
+    let ok = false;
+    try { await navigator.clipboard.writeText(txt); ok = true; } catch (_) {}
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = txt; ta.style.position = 'fixed'; ta.style.top = '-1000px';
+        document.body.appendChild(ta); ta.select();
+        ok = document.execCommand('copy'); ta.remove();
+      } catch (_) {}
+    }
+    if (ok) toast('Скопировано с ПК: ' + txt.slice(0, 80) + (txt.length > 80 ? '…' : ''));
+    else prompt('Текст с ПК:', txt);
+  } catch (e) { toast('Буфер ПК недоступен'); }
+  setStat('ждёт', false);
+}
+
+async function clipSet() {
+  let txt = null;
+  try { txt = await navigator.clipboard.readText(); } catch (_) {}
+  if (!txt) txt = prompt('Текст в буфер ПК:');
+  if (txt === null || txt === '') return;
+  setStat('кладу в буфер ПК…', true);
+  try {
+    await api('/api/clipboard', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: txt }) });
+    toast('В буфере ПК');
+  } catch (e) { toast('Не вышло: ' + String(e.message).slice(0, 80)); }
+  setStat('ждёт', false);
+}
+
+async function shotPc() {
+  setStat('снимаю экран…', true);
+  try {
+    const r = await api('/api/screenshot', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const url = '/api/fs/download?path=' + encodeURIComponent(r.path) + (cookieOk ? '' : '&t=' + encodeURIComponent(token));
+    fsSaveBlob(url, r.name || 'screenshot.png');
+    toast('Скриншот: ' + (r.name || 'готово'));
+  } catch (e) { toast('Скриншот не вышел'); }
+  setStat('ждёт', false);
+}
+
 $('pw').onclick = () => { if (!token) return; $('sheet').classList.add('on'); };
 $('sheet').onclick = async (e) => {
   if (e.target === $('sheet')) { $('sheet').classList.remove('on'); return; }
@@ -1260,6 +1336,9 @@ $('sheet').onclick = async (e) => {
   if (!act) return;
   $('sheet').classList.remove('on');
   if (act === 'srvinfo') { srvBox.classList.add('on'); srvRender(); return; }
+  if (act === 'clipget') { clipGet(); return; }
+  if (act === 'clipset') { clipSet(); return; }
+  if (act === 'screenshot') { shotPc(); return; }
   if (!confirm(NAMES[act])) return;
   try {
     if (act === 'wake' && window.AssiNative && AssiNative.hasWol()) {
@@ -1285,7 +1364,8 @@ function applyPowerCaps(list) {
   const ok = new Set(Array.isArray(list) ? list : []);
   document.querySelectorAll('#sheet .row[data-act]').forEach(r => {
     const a = r.dataset.act;
-    const native = (a === 'wake' && !!window.AssiNative) || a === 'srvinfo';  // WOL шлёт приложение, состояние сервера есть всегда
+    const always = ['srvinfo', 'clipget', 'clipset', 'screenshot'];
+    const native = (a === 'wake' && !!window.AssiNative) || always.includes(a);  // WOL шлёт приложение, состояние сервера есть всегда
     r.style.display = (ok.has(a) || native) ? '' : 'none';
   });
 }
