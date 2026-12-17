@@ -68,6 +68,7 @@ def load():
         d.setdefault("members", [])
         d.setdefault("keys", [])
         d.setdefault("sessions", {})
+        d.setdefault("models", [])
         return d
 
 
@@ -243,3 +244,39 @@ def keys_public(d: dict) -> list[dict]:
 
 def log_key_use(k: dict, detail: str = "") -> None:
     log(f"пул ключей: используется «{k.get('name')}» ({k.get('provider') or '?'}, от {k.get('by')}) {detail}".strip())
+
+
+# --- одобренные группой модели (последнее звено цепочки: free -> local -> group) ---
+
+def models_public(d: dict) -> list[dict]:
+    return [{"providerID": m.get("providerID"), "id": m.get("id"),
+             "by": m.get("by"), "ts": m.get("ts")}
+            for m in d.get("models") or []]
+
+
+def model_approve(d: dict, provider_id, model_id, by: str = "") -> dict:
+    pid = str(provider_id or "").strip()[:60]
+    mid = str(model_id or "").strip()[:120]
+    if not pid or not mid:
+        raise ValueError("нужны провайдер и модель")
+    for m in d.get("models") or []:
+        if m.get("providerID") == pid and m.get("id") == mid:
+            return m
+    m = {"providerID": pid, "id": mid, "by": by or "?", "ts": int(time.time())}
+    d.setdefault("models", []).append(m)
+    save(d)
+    log(f"одобрена модель группы: {pid}/{mid} (от {m['by']})")
+    return m
+
+
+def model_unapprove(d: dict, provider_id, model_id) -> bool:
+    pid = str(provider_id or "").strip()
+    mid = str(model_id or "").strip()
+    ms = d.get("models") or []
+    for i, m in enumerate(ms):
+        if m.get("providerID") == pid and m.get("id") == mid:
+            del ms[i]
+            save(d)
+            log(f"модель исключена из группы: {pid}/{mid}")
+            return True
+    return False

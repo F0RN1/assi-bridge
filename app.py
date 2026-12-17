@@ -26,7 +26,7 @@ PUBLIC_URL = os.environ.get("ASSI_PUBLIC_URL", "https://assi.assi.pro")
 # Гостевые экземпляры (friend, slava) получают лишь чат: без проводника, питания и очереди файлов.
 OWNER = INSTANCE == "assi"
 MODEL = {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 STARTED = time.time()
 DEFAULT_AGENT = os.environ.get("ASSI_AGENT", "build")
 AGENT = DEFAULT_AGENT
@@ -174,7 +174,7 @@ async def ensure_session(p: dict | None = None) -> str:
             if r.status_code == 200:
                 return cur
         r = await api.post("/api/session", json={
-            "title": f"Группа · {name}", "agent": "guest", "model": MODEL,
+            "title": f"Группа · {name}", "agent": "guest", "model": current_model(),
             "location": {"directory": str(group.sandbox(name))},
         })
         r.raise_for_status()
@@ -187,7 +187,7 @@ async def ensure_session(p: dict | None = None) -> str:
         if r.status_code == 200:
             return sid
     r = await api.post("/api/session", json={
-        "title": "Телефон", "agent": current_agent(), "model": MODEL,
+        "title": "Телефон", "agent": current_agent(), "model": current_model(),
         "location": {"directory": WORKDIR},
     })
     r.raise_for_status()
@@ -642,13 +642,124 @@ async def apk_latest(request: Request, token: str | None = Header(default=None, 
     return res
 
 
+# --- Запасные модели: бесплатные -> локальные -> одобренные группой ---------
+LOCAL_PROVIDERS = {x.strip().lower() for x in
+                   os.environ.get("ASSI_LOCAL_PROVIDERS",
+                                  "ollama,lmstudio,lm-studio,llamacpp,local").split(",")
+                   if x.strip()}
+MODEL_CACHE = {"ts": 0.0, "val": []}
+
+
+def current_model() -> dict:
+    m = state.get("model")
+    if isinstance(m, dict) and m.get("providerID") and m.get("id"):
+        return {"providerID": str(m["providerID"]), "id": str(m["id"])}
+    return dict(MODEL)
+
+
+async def fetch_models(force: bool = False) -> list[dict]:
+    """Модели OpenCode (GET /api/model) с кэшем 10 минут."""
+    now = time.time()
+    if not force and MODEL_CACHE["val"] and now - MODEL_CACHE["ts"] < 600:
+        return MODEL_CACHE["val"]
+    try:
+        await ensure_server()
+        r = await api.get("/api/model", timeout=20)
+        if r.status_code == 200:
+            j = r.json()
+            items = j.get("data") if isinstance(j, dict) else j
+            out = []
+            for m in items or []:
+                if not isinstance(m, dict):
+                    continue
+                pid = str(m.get("providerID") or "")
+                mid = str(m.get("modelID") or m.get("id") or "")
+                if not pid or not mid:
+                    continue
+                if m.get("type") and m.get("type") != "chat":
+                    continue
+                out.append({"providerID": pid, "id": mid, "name": m.get("name") or mid,
+                            "cost": m.get("cost") or []})
+            if out:
+                MODEL_CACHE.update(ts=now, val=out)
+    except Exception as e:
+        watch_log(f"models: не удалось получить список: {e}")
+    return MODEL_CACHE["val"]
+
+
+def _model_free(m: dict) -> bool:
+    for c in m.get("cost") or []:
+        try:
+            if float(c.get("input") or 0) == 0 and float(c.get("output") or 0) == 0:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def model_chain(models: list[dict], approved: list[dict], prefer: dict | None = None) -> list[dict]:
+    """Порядок fallback: текущая (если есть) -> бесплатные -> локальные -> одобренные группой."""
+    chain, seen = [], set()
+
+    def add(pid, mid):
+        pid, mid = str(pid or "").strip(), str(mid or "").strip()
+        if pid and mid and (pid, mid) not in seen:
+            seen.add((pid, mid))
+            chain.append({"providerID": pid, "id": mid})
+
+    if prefer:
+        add(prefer.get("providerID"), prefer.get("id"))
+    for m in models:
+        if _model_free(m):
+            add(m["providerID"], m["id"])
+    for m in models:
+        if str(m.get("providerID", "")).lower() in LOCAL_PROVIDERS:
+            add(m["providerID"], m["id"])
+    for m in approved or []:
+        add(m.get("providerID"), m.get("id"))
+    return chain
+
+
+async def session_set_model(sid: str, model: dict) -> bool:
+    try:
+        r = await api.post(f"/api/session/{sid}/model",
+                           json={"model": {"providerID": model["providerID"], "id": model["id"]}},
+                           timeout=15)
+        if r.status_code < 400:
+            watch_log(f"модель сессии {sid}: {model['providerID']}/{model['id']}")
+            return True
+        watch_log(f"модель {model['providerID']}/{model['id']} не принята: {r.status_code} {r.text[:120]}")
+    except Exception as e:
+        watch_log(f"модель {model['providerID']}/{model['id']}: {e}")
+    return False
+
+
+async def switch_model(sid: str, tried: set | None = None) -> dict | None:
+    """Переключить сессию на следующую модель цепочки (пропуская уже пробованные)."""
+    models = await fetch_models()
+    d = group.load()
+    approved = (d or {}).get("models") or []
+    cur = current_model()
+    chain = model_chain(models, approved, prefer=cur)
+    tried = tried or set()
+    for m in chain:
+        key = f"{m['providerID']}/{m['id']}"
+        if key in tried:
+            continue
+        if await session_set_model(sid, m):
+            state["model"] = {"providerID": m["providerID"], "id": m["id"]}
+            save_state()
+            return m
+    return None
+
+
 @app.get("/api/settings")
 async def settings_get(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
     """Текущие настройки агента: какой агент используется и какие есть."""
     auth(request, token)
     return {"agent": current_agent(), "agents": await list_agents(),
             "auto_update": bool(state.get("auto_update", True)),
-            "model": state.get("model") or MODEL}
+            "model": current_model()}
 
 
 @app.post("/api/settings")
@@ -809,6 +920,21 @@ async def chat(request: Request, token: str | None = Header(default=None, alias=
             if attempt < PROMPT_TRIES:
                 await asyncio.sleep(delay)
                 delay *= 2
+        # похоже на недоступную модель/лимит — пробуем следующую из цепочки (free -> local -> группа)
+        cm = current_model()
+        nxt = await switch_model(sid, tried={f"{cm['providerID']}/{cm['id']}"})
+        if nxt:
+            try:
+                r = await api.post(f"/api/session/{sid}/prompt", json={"text": text},
+                                   timeout=PROMPT_TIMEOUT)
+                if r.status_code < 400:
+                    logc_local(f"prompt ok на запасной модели {nxt['providerID']}/{nxt['id']}")
+                    push_bridge_event(f"модель недоступна — переключил на {nxt['providerID']}/{nxt['id']}", "model")
+                    return
+                err = f"{r.status_code} {r.text[:200]}"
+                logc_local(f"prompt на запасной модели не прошёл: {err}")
+            except Exception as e:
+                err = str(e)
         push_bridge_event(f"не удалось отправить сообщение: {err}")
     asyncio.create_task(_send())
     return {"ok": True}
@@ -1001,7 +1127,7 @@ async def session_new(request: Request, token: str | None = Header(default=None,
         name = p.get("name") or "guest"
         title = title or f"Группа · {name}"
         r = await api.post("/api/session", json={
-            "title": title, "agent": "guest", "model": MODEL,
+            "title": title, "agent": "guest", "model": current_model(),
             "location": {"directory": str(group.sandbox(name))},
         })
         if r.status_code >= 400:
@@ -1012,7 +1138,7 @@ async def session_new(request: Request, token: str | None = Header(default=None,
     title = title or "Телефон " + datetime.datetime.now().strftime("%d.%m %H:%M")
     agent = _clean_agent(body.get("agent")) or current_agent()
     r = await api.post("/api/session", json={
-        "title": title, "agent": agent, "model": MODEL,
+        "title": title, "agent": agent, "model": current_model(),
         "location": {"directory": WORKDIR},
     })
     if r.status_code >= 400:
@@ -1097,7 +1223,7 @@ async def group_info(request: Request, token: str | None = Header(default=None, 
     return {"exists": True, "is_owner": bool(p.get("owner")), "name": d.get("name"),
             "group_token": d["group_token"] if p.get("owner") else "",
             "members": members,
-            "keys": group.keys_public(d),
+            "keys": group.keys_public(d), "models": group.models_public(d),
             "me": {"name": p.get("name"), "who": p.get("who"), "allow_pc": bool(p.get("allow_pc")),
                    "sandbox": str(group.sandbox(p.get("name") or "guest")) if not p.get("owner") else ""}}
 
@@ -1210,6 +1336,48 @@ async def group_key_del(kid: str, request: Request, token: str | None = Header(d
         raise HTTPException(403, "только свой ключ")
     group.key_del(d, kid)
     return {"ok": True, "removed": kid}
+
+
+@app.get("/api/group/models")
+async def group_models(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    """Модели, одобренные группой (запасные после бесплатных и локальных)."""
+    auth(request, token)
+    d = group.load()
+    return {"exists": d is not None, "models": group.models_public(d) if d else []}
+
+
+@app.post("/api/group/models")
+async def group_model_add(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    p = auth(request, token)
+    d = group.load()
+    if d is None:
+        raise HTTPException(400, "сначала создай группу")
+    body = await request.json()
+    try:
+        m = group.model_approve(d, body.get("providerID") or body.get("provider"),
+                                body.get("id") or body.get("modelID"), p.get("name") or "owner")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "providerID": m["providerID"], "id": m["id"], "by": m["by"]}
+
+
+@app.post("/api/group/models/remove")
+async def group_model_remove(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    p = auth(request, token)
+    d = group.load()
+    if d is None:
+        raise HTTPException(400, "группы нет")
+    body = await request.json()
+    pid = str(body.get("providerID") or body.get("provider") or "").strip()
+    mid = str(body.get("id") or body.get("modelID") or "").strip()
+    cur = next((m for m in d.get("models") or []
+                if m.get("providerID") == pid and m.get("id") == mid), None)
+    if cur is None:
+        raise HTTPException(404, "нет такой модели")
+    if not p.get("owner") and cur.get("by") != p.get("name"):
+        raise HTTPException(403, "только владелец или тот, кто одобрил")
+    group.model_unapprove(d, pid, mid)
+    return {"ok": True}
 
 
 # ---------- файлы ПК -> телефон ----------
@@ -2132,6 +2300,13 @@ HUB_GROUP_JS = """
            '<button class="btn mini" type="button" onclick="gKeyDel(\\''+esc(k.id)+'\\')">удалить</button></span></div>';
       });
       h+='<div style="margin-top:8px"><input id="gkname" placeholder="название" style="'+IN+'"> <input id="gkprov" placeholder="провайдер" style="'+IN+'"> <input id="gkkey" placeholder="API-ключ" style="'+IN+'"> <button class="btn mini primary" type="button" onclick="gKeyAdd()">отдать в пул</button></div></div>';
+      h+='<div style="margin-top:14px"><b>Одобренные модели</b> <span style="color:var(--muted)">(запасные после бесплатных и локальных)</span>';
+      var ms=j.models||[];
+      if(!ms.length) h+='<div style="color:var(--muted)">пусто</div>';
+      ms.forEach(function(m){
+        h+='<div class="field"><span class="val"><code>'+esc(m.providerID)+'/'+esc(m.id)+'</code> · от '+esc(m.by)+' <button class="btn mini" type="button" onclick="gModelDel(\\''+esc(m.providerID)+'\\',\\''+esc(m.id)+'\\')">убрать</button></span></div>';
+      });
+      h+='<div style="margin-top:8px"><input id="gmprov" placeholder="провайдер (openai, zai...)" style="'+IN+'"> <input id="gmmodel" placeholder="id модели" style="'+IN+'"> <button class="btn mini primary" type="button" onclick="gModelAdd()">одобрить</button></div></div>';
       body.innerHTML=h;
     }).catch(function(e){ st.className='pill bad'; st.innerHTML='<i></i>ошибка'; body.textContent=String(e.message||e); });
   }
@@ -2148,6 +2323,11 @@ HUB_GROUP_JS = """
     api('POST','/api/group/keys',{name:name,provider:prov,key:key}).then(function(){toast2('ключ в пуле'); render();}).catch(function(e){toast2(e.message);}); };
   window.gKeyDel=function(id){ if(!confirm('Удалить ключ из пула?')) return;
     api('DELETE','/api/group/keys/'+encodeURIComponent(id)).then(function(){toast2('удалён'); render();}).catch(function(e){toast2(e.message);}); };
+  window.gModelAdd=function(){ var g=function(id){var e=document.getElementById(id);return e?e.value.trim():'';};
+    var prov=g('gmprov'), mid=g('gmmodel'); if(!prov||!mid){toast2('нужны провайдер и модель');return;}
+    api('POST','/api/group/models',{providerID:prov,id:mid}).then(function(){toast2('модель одобрена'); render();}).catch(function(e){toast2(e.message);}); };
+  window.gModelDel=function(prov,mid){ if(!confirm('Убрать модель из группы?')) return;
+    api('POST','/api/group/models/remove',{providerID:prov,id:mid}).then(function(){toast2('убрана'); render();}).catch(function(e){toast2(e.message);}); };
   render();
 })();
 """
