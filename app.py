@@ -878,7 +878,7 @@ APK_PATH = next((p for p in APK_PATHS if p.exists()), APK_PATHS[-1])
 APK_RELEASE_URL = "https://github.com/F0RN1/assi-app/releases/latest/download/app-release.apk"
 
 
-@app.get("/apk")
+@app.api_route("/apk", methods=["GET", "HEAD"])
 async def apk():
     """Свежий APK — чтобы ставить приложение на телефон без кабеля."""
     if not APK_PATH.exists():
