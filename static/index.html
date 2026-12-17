@@ -195,6 +195,22 @@
   #srv { position:fixed; inset:0; background:var(--bg); z-index:62; display:none; flex-direction:column; }
   #srv.on { display:flex; }
   #srvbody { flex:1; overflow-y:auto; padding:6px 0 24px; }
+  #vault { position:fixed; inset:0; background:var(--bg); z-index:62; display:none; flex-direction:column; }
+  #vault.on { display:flex; }
+  #vaultbody { flex:1; overflow-y:auto; padding:6px 0 24px; }
+  .vsearch { display:flex; gap:8px; padding:0 14px 10px; }
+  .vsearch input { flex:1; padding:10px 12px; border-radius:var(--r-md); border:1px solid var(--line);
+                   background:#0a0b0e; color:var(--txt); font:13.5px var(--ui); }
+  .vsearch input:focus { outline:none; border-color:#bbf35166; }
+  .vsearch button { padding:0 14px; border-radius:var(--r-md); border:1px solid var(--line);
+                    background:var(--raised); color:var(--txt); font:500 13px var(--ui); }
+  .vrow { padding:11px 16px; border-bottom:1px solid var(--line); cursor:pointer; }
+  .vrow:active { background:var(--raised); }
+  .vrow .n { font-size:14px; }
+  .vrow .m { color:var(--dim); font:11.5px var(--mono); margin-top:2px; }
+  .vrow .s { color:var(--dim); font-size:12.5px; margin-top:3px; line-height:1.4; }
+  .vnote { padding:14px 16px 30px; white-space:pre-wrap; word-break:break-word; font:14px/1.55 var(--ui); }
+  .vnote .vmeta { color:var(--dim); font:11.5px var(--mono); margin-bottom:10px; }
   .fhead #srvrefresh { margin-left:auto; width:40px; height:40px; min-width:40px; border-radius:11px;
                        background:var(--surface); border:1px solid var(--line); color:var(--dim);
                        display:grid; place-items:center; }
@@ -318,6 +334,18 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8a2 2 0 012-2h2l1.5-2h5L16 6h2a2 2 0 012 2v9a2 2 0 01-2 2H6a2 2 0 01-2-2z"/><circle cx="12" cy="12.5" r="3.2"/></svg>
       Скриншот ПК
     </div>
+    <div class="row" data-act="vault">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5a2 2 0 012-2h12v18H6a2 2 0 01-2-2z"/><path d="M8 3v18"/><path d="M12 8h4M12 12h4"/></svg>
+      Obsidian (заметки)
+    </div>
+    <div class="row" data-act="quicknote">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 013 3L8 18l-4 1 1-4z"/></svg>
+      Заметка в Obsidian
+    </div>
+    <div class="row" data-act="remind">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 10-12 0c0 7-3 8-3 8h18s-3-1-3-8"/><path d="M13.7 21a2 2 0 01-3.4 0"/></svg>
+      Напоминание
+    </div>
     <div class="row danger" data-act="shutdown">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5"/></svg>
       Выключить
@@ -364,10 +392,31 @@
   <div id="srvbody"></div>
 </div>
 
+<div id="vault" role="dialog" aria-label="заметки Obsidian">
+  <div class="fhead">
+    <button id="vclose" aria-label="назад">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <path d="M15 5l-7 7 7 7"/>
+      </svg>
+    </button>
+    <div class="ttl" id="vttl">Obsidian</div>
+    <button id="vrefresh" title="обновить" aria-label="обновить">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M20 12a8 8 0 11-2.3-5.6"/><path d="M20 4v5h-5"/>
+      </svg>
+    </button>
+  </div>
+  <div class="vsearch">
+    <input id="vq" placeholder="поиск по заметкам и содержимому" autocomplete="off">
+    <button id="vgo">найти</button>
+  </div>
+  <div id="vaultbody"></div>
+</div>
+
 <div id="setup">
   <div class="card">
     <h2>Подключение</h2>
-    <p>Вставь <b>код подключения</b> целиком — строка вида <span style="font-family:var(--mono)">https://адрес/?token=…</span>. Её показывает установщик на компьютере и страница <span style="font-family:var(--mono)">/local</span>.</p>
+    <p>Вставь <b>код подключения</b> целиком — строка вида <span style="font-family:var(--mono)">https://адрес/#token=…</span>. Её показывает установщик на компьютере и страница <span style="font-family:var(--mono)">/local</span>.</p>
     <input id="tok" placeholder="код подключения или токен" autocomplete="off">
     <p id="tokmsg"></p>
     <button class="go" id="tokgo">Подключиться</button>
@@ -893,6 +942,13 @@ function openStream() {
       refresh();
       return;
     }
+    if (e.type === 'reminder') {
+      const m = (e.data && e.data.message) || 'напоминание';
+      try { toast(m, 7000); } catch (_) {}
+      if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+      try { notify(); } catch (_) {}
+      return;
+    }
     if (e.type === 'bridge.error') {
       busy = false;
       const m = (e.data && e.data.message) || 'поток недоступен';
@@ -1260,6 +1316,119 @@ async function srvRender() {
 $('srvclose').onclick = () => srvBox.classList.remove('on');
 $('srvrefresh').onclick = srvRender;
 
+/* ---------- Obsidian: заметки через мост ---------- */
+const vBox = $('vault'), vBody = $('vaultbody'), vQ = $('vq'), vTtl = $('vttl');
+let vPath = '', vNote = '';
+
+function vRow(name, sub, snip, onClick) {
+  const d = document.createElement('div');
+  d.className = 'vrow';
+  const n = document.createElement('div'); n.className = 'n'; n.textContent = name; d.appendChild(n);
+  if (sub) { const m = document.createElement('div'); m.className = 'm'; m.textContent = sub; d.appendChild(m); }
+  if (snip) { const s = document.createElement('div'); s.className = 's'; s.textContent = snip; d.appendChild(s); }
+  if (onClick) d.onclick = onClick;
+  return d;
+}
+
+async function vaultOpen() {
+  vBox.classList.add('on');
+  vPath = ''; vNote = ''; vQ.value = '';
+  vTtl.textContent = 'Obsidian';
+  await vaultList('');
+}
+
+async function vaultList(path) {
+  vNote = '';
+  vTtl.textContent = 'Obsidian';
+  vBody.innerHTML = '<div class="vnote"><div class="vmeta">читаю…</div></div>';
+  try {
+    const r = await api('/api/vault/list' + (path ? '?path=' + encodeURIComponent(path) : ''));
+    vPath = r.path || '';
+    vBody.innerHTML = '';
+    if (vPath) vBody.appendChild(vRow('↑ наверх', vPath, '', () => vaultList(r.parent)));
+    if (!r.entries.length) vBody.appendChild(vRow('пусто', '', '', null));
+    for (const e of r.entries) {
+      const sub = e.dir ? 'папка' : (e.size ? (Math.round(e.size / 102.4) / 10) + ' КБ' : '');
+      vBody.appendChild(vRow((e.dir ? '📁 ' : '📄 ') + e.name, sub, '',
+        () => (e.dir ? vaultList(e.path) : vaultNote(e.path))));
+    }
+  } catch (e) {
+    vBody.innerHTML = '<div class="vnote"><div class="vmeta">не открылось: ' + esc(String(e.message || e)) + '</div></div>';
+  }
+}
+
+async function vaultNote(path) {
+  vBody.innerHTML = '<div class="vnote"><div class="vmeta">читаю…</div></div>';
+  try {
+    const r = await api('/api/vault/note?path=' + encodeURIComponent(path));
+    vNote = r.path;
+    vTtl.textContent = r.name || 'заметка';
+    vBody.innerHTML = '';
+    const d = document.createElement('div'); d.className = 'vnote';
+    const meta = document.createElement('div'); meta.className = 'vmeta'; meta.textContent = r.path;
+    d.appendChild(meta);
+    d.appendChild(document.createTextNode(r.text || ''));
+    vBody.appendChild(d);
+    vBody.scrollTop = 0;
+  } catch (e) {
+    vBody.innerHTML = '<div class="vnote"><div class="vmeta">не прочиталось: ' + esc(String(e.message || e)) + '</div></div>';
+  }
+}
+
+async function vaultSearch() {
+  const q = vQ.value.trim();
+  vBody.innerHTML = '<div class="vnote"><div class="vmeta">ищу…</div></div>';
+  try {
+    const r = await api('/api/vault/search?q=' + encodeURIComponent(q));
+    vPath = ''; vNote = '';
+    vTtl.textContent = q ? 'Поиск: ' + q : 'Недавние';
+    vBody.innerHTML = '';
+    if (!r.items.length) vBody.appendChild(vRow('ничего не нашлось', '', '', null));
+    for (const it of r.items)
+      vBody.appendChild(vRow(it.name, it.path, it.snippet, () => vaultNote(it.path)));
+  } catch (e) {
+    vBody.innerHTML = '<div class="vnote"><div class="vmeta">ошибка: ' + esc(String(e.message || e)) + '</div></div>';
+  }
+}
+
+$('vclose').onclick = () => {
+  if (vNote) { vNote = ''; vTtl.textContent = 'Obsidian'; vaultList(vPath); }
+  else vBox.classList.remove('on');
+};
+$('vrefresh').onclick = () => {
+  if (vNote) vaultNote(vNote);
+  else if (vQ.value.trim()) vaultSearch();
+  else vaultList(vPath);
+};
+$('vgo').onclick = vaultSearch;
+vQ.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); vaultSearch(); } });
+
+async function quickNote() {
+  const text = prompt('Заметка в Obsidian (в дневную заметку «Заметки с телефона»):');
+  if (!text || !text.trim()) return;
+  setStat('пишу заметку…', true);
+  try {
+    const r = await api('/api/vault/quick', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                              body: JSON.stringify({ text }) });
+    toast('Записано: ' + (r.name || 'заметка'));
+  } catch (_) { toast('Не записалось'); }
+  setStat('ждёт', false);
+}
+
+async function addReminder() {
+  const text = prompt('О чём напомнить?');
+  if (!text || !text.trim()) return;
+  const raw = prompt('Через сколько минут?', '30');
+  if (raw === null) return;
+  const min = parseFloat(String(raw).replace(',', '.'));
+  if (!(min > 0)) { toast('Нужно число минут'); return; }
+  try {
+    const r = await api('/api/reminders', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                            body: JSON.stringify({ text, in_min: min }) });
+    toast('Напомню ' + (r.due_text || ''));
+  } catch (_) { toast('Не поставилось'); }
+}
+
 const NAMES = { wake: 'Разбудить ноут (WOL)?', lock: 'Заблокировать ноут?', sleep: 'Усыпить ноут?', reboot: 'Перезагрузить ноут?', shutdown: 'Выключить ноут?', stopserver: 'Остановить сервер? Чат замолчит, пока не включишь его снова с телефона.' };
 async function wakeWait() {
   for (let i = 0; i < 60; i++) {
@@ -1339,6 +1508,9 @@ $('sheet').onclick = async (e) => {
   if (act === 'clipget') { clipGet(); return; }
   if (act === 'clipset') { clipSet(); return; }
   if (act === 'screenshot') { shotPc(); return; }
+  if (act === 'vault') { vaultOpen(); return; }
+  if (act === 'quicknote') { quickNote(); return; }
+  if (act === 'remind') { addReminder(); return; }
   if (!confirm(NAMES[act])) return;
   try {
     if (act === 'wake' && window.AssiNative && AssiNative.hasWol()) {
@@ -1364,7 +1536,7 @@ function applyPowerCaps(list) {
   const ok = new Set(Array.isArray(list) ? list : []);
   document.querySelectorAll('#sheet .row[data-act]').forEach(r => {
     const a = r.dataset.act;
-    const always = ['srvinfo', 'clipget', 'clipset', 'screenshot'];
+    const always = ['srvinfo', 'clipget', 'clipset', 'screenshot', 'vault', 'quicknote', 'remind'];
     const native = (a === 'wake' && !!window.AssiNative) || always.includes(a);  // WOL шлёт приложение, состояние сервера есть всегда
     r.style.display = (ok.has(a) || native) ? '' : 'none';
   });

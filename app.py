@@ -529,6 +529,7 @@ async def _watch_loop() -> None:
 @app.on_event("startup")
 async def _on_startup() -> None:
     asyncio.create_task(_watch_loop())
+    asyncio.create_task(_reminder_loop())
 
 
 @app.get("/api/update")
@@ -1191,6 +1192,274 @@ async def screenshot(request: Request, token: str | None = Header(default=None, 
     if code != 0 or not path.exists():
         raise HTTPException(502, (err or "не удалось снять экран").strip()[:200])
     return {"ok": True, "path": str(path), "name": name, "size": path.stat().st_size}
+
+
+# ---------- память: Obsidian через мост, быстрые заметки, напоминания ----------
+
+VAULT = Path(os.environ.get("ASSI_VAULT", r"C:\Users\Forni\Assi\хранилище"))
+QUICKNOTE_SUB = "Память ИИ/Заметки с телефона"
+REMINDERS = ROOT / ("reminders.json" if INSTANCE == "assi" else f"reminders-{INSTANCE}.json")
+_REM_LOCK = threading.Lock()
+NOTE_MAX = 2 * 1024 * 1024
+
+
+def _vault_guard(raw: str) -> Path:
+    """Путь внутри хранилища Obsidian (относительный или абсолютный); наружу — 403."""
+    base = VAULT.resolve()
+    raw = (raw or "").strip()
+    if not raw:
+        return base
+    p = Path(raw).expanduser()
+    p = (p if p.is_absolute() else base / p).resolve()
+    try:
+        p.relative_to(base)
+    except ValueError:
+        raise HTTPException(403, "вне хранилища Obsidian")
+    return p
+
+
+def _vault_rel(p: Path) -> str:
+    try:
+        return str(p.resolve().relative_to(VAULT.resolve())).replace("\\", "/")
+    except Exception:
+        return ""
+
+
+@app.get("/api/vault/list")
+async def vault_list(request: Request, path: str = "",
+                     token: str | None = Header(default=None, alias="X-Bridge-Token"),
+                     t: str | None = None):
+    """Папки и .md-заметки Obsidian (только внутри хранилища)."""
+    p = auth(request, token or t)
+    owner_only(p)
+    if not VAULT.is_dir():
+        raise HTTPException(503, "хранилище Obsidian не найдено")
+    vp = _vault_guard(path)
+    if not vp.is_dir():
+        raise HTTPException(404, "нет такой папки")
+    entries = []
+    try:
+        for it in vp.iterdir():
+            if it.name.startswith("."):
+                continue
+            try:
+                st = it.stat()
+                is_dir = it.is_dir()
+                if not is_dir and it.suffix.lower() != ".md":
+                    continue
+                entries.append({"name": it.name, "path": _vault_rel(it), "dir": is_dir,
+                                "size": 0 if is_dir else st.st_size, "mtime": int(st.st_mtime)})
+            except OSError:
+                continue
+    except PermissionError:
+        raise HTTPException(403, "нет доступа")
+    entries.sort(key=lambda e: (not e["dir"], e["name"].casefold()))
+    relp = _vault_rel(vp)
+    parent = "" if relp in ("", ".") else _vault_rel(vp.parent)
+    return {"path": relp, "parent": parent, "entries": entries[:1000]}
+
+
+@app.get("/api/vault/note")
+async def vault_note(request: Request, path: str,
+                     token: str | None = Header(default=None, alias="X-Bridge-Token"),
+                     t: str | None = None):
+    """Текст markdown-заметки из хранилища."""
+    p = auth(request, token or t)
+    owner_only(p)
+    fp = _vault_guard(path)
+    if not fp.is_file():
+        raise HTTPException(404, "нет такой заметки")
+    if fp.suffix.lower() != ".md":
+        raise HTTPException(400, "только .md")
+    if fp.stat().st_size > NOTE_MAX:
+        raise HTTPException(413, "заметка слишком большая")
+    text = fp.read_text("utf-8-sig", errors="replace")
+    return {"path": _vault_rel(fp), "name": fp.name, "text": text[:NOTE_MAX],
+            "mtime": int(fp.stat().st_mtime)}
+
+
+@app.get("/api/vault/search")
+async def vault_search(request: Request, q: str = "", limit: int = 30,
+                       token: str | None = Header(default=None, alias="X-Bridge-Token"),
+                       t: str | None = None):
+    """Поиск по заметкам Obsidian; пустой q — последние изменённые."""
+    p = auth(request, token or t)
+    owner_only(p)
+    if not VAULT.is_dir():
+        raise HTTPException(503, "хранилище Obsidian не найдено")
+    q = (q or "").strip()
+    lim = max(1, min(int(limit or 30), 80))
+
+    def run() -> list[dict]:
+        base = VAULT.resolve()
+        res: list[dict] = []
+        if not q:
+            files = []
+            for fp in base.rglob("*.md"):
+                if ".obsidian" in fp.parts:
+                    continue
+                try:
+                    files.append((fp.stat().st_mtime, fp))
+                except OSError:
+                    continue
+            files.sort(reverse=True)
+            for mt, fp in files[:lim]:
+                res.append({"path": _vault_rel(fp), "name": fp.name, "snippet": "", "mtime": int(mt)})
+            return res
+        ql = q.casefold()
+        for fp in base.rglob("*.md"):
+            if ".obsidian" in fp.parts:
+                continue
+            try:
+                if fp.stat().st_size > NOTE_MAX:
+                    continue
+                txt = fp.read_text("utf-8-sig", errors="replace")
+            except OSError:
+                continue
+            i = txt.casefold().find(ql)
+            if i < 0 and ql not in fp.name.casefold():
+                continue
+            snip = ""
+            if i >= 0:
+                a = max(0, i - 60)
+                b = min(len(txt), i + len(q) + 90)
+                snip = ("…" if a else "") + txt[a:b].replace("\r", " ").replace("\n", " ") + ("…" if b < len(txt) else "")
+            res.append({"path": _vault_rel(fp), "name": fp.name, "snippet": snip, "mtime": int(fp.stat().st_mtime)})
+            if len(res) >= lim:
+                break
+        return res
+
+    return {"q": q, "items": await asyncio.to_thread(run)}
+
+
+@app.post("/api/vault/quick")
+async def vault_quick(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    """Быстрая заметка с телефона — строка с временем в дневную заметку «Заметки с телефона»."""
+    p = auth(request, token)
+    owner_only(p)
+    body = await request.json()
+    text = str(body.get("text") or "").strip()
+    if not text:
+        raise HTTPException(400, "пусто")
+    if len(text) > 20_000:
+        raise HTTPException(413, "слишком длинно")
+    now = datetime.datetime.now()
+    rel = f"{QUICKNOTE_SUB}/{now.strftime('%Y-%m-%d')}.md"
+    fp = _vault_guard(rel)
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    new = not fp.exists()
+    body_text = text.replace("\r\n", "\n").replace("\r", "\n")
+    with fp.open("a", encoding="utf-8") as f:
+        if new:
+            f.write(f"# Заметки с телефона — {now.strftime('%Y-%m-%d')}\n\n")
+        f.write(f"- {now.strftime('%H:%M')} — " + body_text.replace("\n", "\n  ") + "\n")
+    return {"ok": True, "path": _vault_rel(fp), "name": fp.name}
+
+
+def _rem_load() -> list[dict]:
+    if not REMINDERS.exists():
+        return []
+    try:
+        d = json.loads(REMINDERS.read_text("utf-8-sig"))
+        return d if isinstance(d, list) else []
+    except Exception:
+        return []
+
+
+def _rem_save(items: list[dict]) -> None:
+    tmp = REMINDERS.with_name(REMINDERS.name + ".tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), "utf-8")
+    tmp.replace(REMINDERS)
+
+
+def _rem_text(r: dict) -> dict:
+    due = float(r.get("due") or 0)
+    return {"id": r.get("id"), "text": r.get("text", ""), "due": due,
+            "due_text": datetime.datetime.fromtimestamp(due).strftime("%d.%m %H:%M"),
+            "done": bool(r.get("done"))}
+
+
+@app.get("/api/reminders")
+async def reminders_list(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    auth(request, token)
+    now = time.time()
+    with _REM_LOCK:
+        items = [r for r in _rem_load() if not r.get("done") or float(r.get("due") or 0) > now - 86400]
+    items.sort(key=lambda r: float(r.get("due") or 0))
+    return {"now": now, "items": [_rem_text(r) for r in items]}
+
+
+@app.post("/api/reminders")
+async def reminders_add(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    """Напоминание: {text, in_min} или {text, due} (unix-время, сек)."""
+    auth(request, token)
+    body = await request.json()
+    text = str(body.get("text") or "").strip()
+    if not text:
+        raise HTTPException(400, "пусто")
+    try:
+        if body.get("due"):
+            due = float(body["due"])
+        else:
+            in_min = float(body.get("in_min") or 0)
+            if in_min <= 0:
+                raise HTTPException(400, "нужно время")
+            due = time.time() + in_min * 60
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(400, "плохое время")
+    if due < time.time() - 5:
+        raise HTTPException(400, "время уже прошло")
+    rid = "r" + secrets.token_hex(4)
+    with _REM_LOCK:
+        items = _rem_load()
+        if len(items) >= 200:
+            raise HTTPException(413, "слишком много напоминаний")
+        items.append({"id": rid, "text": text[:500], "due": due, "done": False})
+        _rem_save(items)
+    return {"ok": True, "id": rid, "due": due,
+            "due_text": datetime.datetime.fromtimestamp(due).strftime("%d.%m %H:%M")}
+
+
+@app.delete("/api/reminders/{rid}")
+async def reminders_del(rid: str, request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    auth(request, token)
+    with _REM_LOCK:
+        items = _rem_load()
+        left = [r for r in items if r.get("id") != rid]
+        _rem_save(left)
+    return {"ok": True, "removed": len(items) - len(left)}
+
+
+async def _reminder_loop() -> None:
+    """Раз в 15 с проверяет напоминания; сработавшее уходит в SSE-поток телефона."""
+    await asyncio.sleep(10)
+    while True:
+        try:
+            now = time.time()
+            fired: list[dict] = []
+            with _REM_LOCK:
+                items = _rem_load()
+                changed = False
+                kept = []
+                for r in items:
+                    due = float(r.get("due") or 0)
+                    if not r.get("done") and due <= now:
+                        r["done"] = True
+                        changed = True
+                        fired.append(r)
+                    if r.get("done") and due < now - 3 * 86400:
+                        changed = True
+                        continue
+                    kept.append(r)
+                if changed:
+                    _rem_save(kept)
+            for r in fired:
+                push_bridge_event("⏰ " + str(r.get("text") or ""), "reminder")
+        except Exception as e:
+            logc_local(f"reminder loop: {e}")
+        await asyncio.sleep(15)
 
 
 @app.post("/api/share")
