@@ -1,5 +1,5 @@
 ﻿"""Мост телефон <-> OpenCode. FastAPI + PWA + faster-whisper."""
-import asyncio, base64, json, os, re, secrets, shutil, socket, subprocess, sys, tempfile, time, uuid, datetime
+import asyncio, base64, json, os, re, secrets, shutil, socket, subprocess, sys, tempfile, time, uuid, datetime, zipfile
 from pathlib import Path
 
 import httpx
@@ -24,7 +24,7 @@ PUBLIC_URL = os.environ.get("ASSI_PUBLIC_URL", "https://assi.assi.pro")
 # Гостевые экземпляры (friend, slava) получают лишь чат: без проводника, питания и очереди файлов.
 OWNER = INSTANCE == "assi"
 MODEL = {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.5.0"
 STARTED = time.time()
 AGENT = "build"
 WORKDIR = str(Path.home())
@@ -329,6 +329,191 @@ def _human_uptime(sec: int) -> str:
     if h:
         return f"{h} ч {m} мин"
     return f"{m} мин"
+
+
+# --- Автообновление моста и APK, сторож туннеля ---------------------------
+UPDATE_ZIP = "https://codeload.github.com/F0RN1/assi-bridge/zip/refs/heads/main"
+UPDATE_APP_RAW = "https://raw.githubusercontent.com/F0RN1/assi-bridge/main/app.py"
+APK_RELEASES_API = "https://api.github.com/repos/F0RN1/assi-app/releases/latest"
+WATCH_LOG = LOGS / "watch.log"
+# Что НИКОГДА не затирать при обновлении (состояние, секреты, логи, окружение).
+UPD_KEEP_TOP = {".venv", "logs", "shared", ".git", "__pycache__", "connect.txt",
+                "probe_last.json", ".env", "bridge.json", "bridge-friend.json"}
+UPD_KEEP_NAME = re.compile(r"^(bridge.*\.json|.*\.log|client.*\.log|probe_last\.json)$", re.I)
+
+
+def watch_log(msg: str) -> None:
+    try:
+        with open(WATCH_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')} {msg}\n")
+    except OSError:
+        pass
+
+
+def _ver_tuple(v: str) -> tuple:
+    return tuple(int(x) for x in re.findall(r"\d+", str(v or ""))[:4])
+
+
+_UPDATE_CACHE = {"ts": 0.0, "val": None}
+_APK_CACHE = {"ts": 0.0, "val": None}
+
+
+async def check_bridge_update(force: bool = False) -> dict:
+    """Сравнить APP_VERSION с версией в GitHub main (кэш 10 минут)."""
+    now = time.time()
+    if not force and _UPDATE_CACHE["val"] and now - _UPDATE_CACHE["ts"] < 600:
+        return _UPDATE_CACHE["val"]
+    latest = ""
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as hc:
+            r = await hc.get(UPDATE_APP_RAW)
+            if r.status_code == 200:
+                m = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', r.text, re.M)
+                if m:
+                    latest = m.group(1)
+    except Exception as e:
+        watch_log(f"update check error: {e}")
+    res = {"current": APP_VERSION, "latest": latest,
+           "available": bool(latest) and _ver_tuple(latest) > _ver_tuple(APP_VERSION)}
+    _UPDATE_CACHE.update(ts=now, val=res)
+    return res
+
+
+async def apply_bridge_update() -> dict:
+    """Скачать main.zip с GitHub, заменить файлы кода (кроме состояния и секретов), перезапустить мост."""
+    info = await check_bridge_update(force=True)
+    if not info["available"]:
+        return {"ok": True, "updated": False, **info}
+    tmp = Path(tempfile.mkdtemp(prefix="assi-upd-"))
+    try:
+        zpath = tmp / "main.zip"
+        async with httpx.AsyncClient(timeout=180, follow_redirects=True) as hc:
+            r = await hc.get(UPDATE_ZIP)
+            r.raise_for_status()
+            zpath.write_bytes(r.content)
+        with zipfile.ZipFile(zpath) as z:
+            z.extractall(tmp / "src")
+            names = z.namelist()
+        roots = {n.split("/", 1)[0] for n in names if "/" in n}
+        src = tmp / "src" / next(iter(roots))
+        if not (src / "app.py").exists():
+            raise RuntimeError("в архиве нет app.py")
+        copied = 0
+        for item in src.rglob("*"):
+            rel = item.relative_to(src)
+            if rel.parts[0] in UPD_KEEP_TOP or UPD_KEEP_NAME.match(item.name):
+                continue
+            dest = ROOT / rel
+            if item.is_dir():
+                dest.mkdir(parents=True, exist_ok=True)
+            else:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item, dest)
+                copied += 1
+        watch_log(f"update applied: {APP_VERSION} -> {info['latest']} files={copied}")
+        _spawn_assi("restart", delay=3)
+        return {"ok": True, "updated": True, **info, "files": copied}
+    except Exception as e:
+        watch_log(f"update failed: {e}")
+        return {"ok": False, "error": str(e), **info}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _tunnel_configured() -> bool:
+    if state.get("tunnel_token"):
+        return True
+    return (Path.home() / ".cloudflared" / "config.yml").exists()
+
+
+_TUNNEL_WD = {"last": 0.0, "count": 0, "window": 0.0}
+
+
+def _tunnel_needs_restart() -> bool:
+    """Туннель настроен, но cloudflared не запущен — пора поднимать (не чаще раза в 30 с, до 10/час)."""
+    if not _tunnel_configured():
+        return False
+    if _tunnel_running():
+        _TUNNEL_WD["count"] = 0
+        return False
+    now = time.time()
+    if now - _TUNNEL_WD["last"] < 30:
+        return False
+    if now - _TUNNEL_WD["window"] > 3600:
+        _TUNNEL_WD.update(window=now, count=0)
+    if _TUNNEL_WD["count"] >= 10:
+        return False
+    _TUNNEL_WD.update(last=now)
+    _TUNNEL_WD["count"] += 1
+    return True
+
+
+async def _watch_loop() -> None:
+    """Сторож: переподнимает упавший туннель, раз в час проверяет обновление моста."""
+    await asyncio.sleep(25)
+    last_upd = time.time()
+    while True:
+        try:
+            if OWNER and _tunnel_needs_restart():
+                watch_log("туннель не запущен — поднимаю заново (assi.ps1 on)")
+                _spawn_assi("on", delay=1)
+            if OWNER and state.get("auto_update", True) and time.time() - last_upd > 3600:
+                last_upd = time.time()
+                info = await check_bridge_update()
+                if info["available"]:
+                    watch_log(f"найдено обновление {info['latest']} (сейчас {APP_VERSION}) — ставлю")
+                    res = await apply_bridge_update()
+                    watch_log(f"обновление: ok={res.get('ok')} updated={res.get('updated')} err={res.get('error', '')}")
+        except Exception as e:
+            watch_log(f"watch error: {e}")
+        await asyncio.sleep(60)
+
+
+@app.on_event("startup")
+async def _on_startup() -> None:
+    asyncio.create_task(_watch_loop())
+
+
+@app.get("/api/update")
+async def update_check(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    p = auth(request, token)
+    owner_only(p)
+    return await check_bridge_update(force=True)
+
+
+@app.post("/api/update")
+async def update_apply(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    p = auth(request, token)
+    owner_only(p)
+    return await apply_bridge_update()
+
+
+@app.get("/api/apk-latest")
+async def apk_latest(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    """Последняя версия APK с GitHub Releases (кэш час) — для автообновления приложения."""
+    auth(request, token)
+    now = time.time()
+    if _APK_CACHE["val"] and now - _APK_CACHE["ts"] < 3600:
+        return _APK_CACHE["val"]
+    ver, url, notes = "", APK_RELEASE_URL, ""
+    try:
+        async with httpx.AsyncClient(timeout=15) as hc:
+            r = await hc.get(APK_RELEASES_API, headers={"User-Agent": "assi-bridge"})
+            if r.status_code == 200:
+                d = r.json()
+                ver = str(d.get("tag_name") or "").lstrip("vV")
+                for a in d.get("assets") or []:
+                    if str(a.get("name", "")).endswith(".apk") and a.get("browser_download_url"):
+                        url = a["browser_download_url"]
+                        break
+                notes = str(d.get("body") or "")[:400]
+    except Exception as e:
+        watch_log(f"apk-latest error: {e}")
+    if not ver:
+        return {"version": "", "url": url, "notes": ""}
+    res = {"version": ver, "url": url, "notes": notes}
+    _APK_CACHE.update(ts=now, val=res)
+    return res
 
 
 # --- Управление питанием -------------------------------------------------
@@ -965,6 +1150,41 @@ document.querySelectorAll('[data-qr]').forEach(b=>b.addEventListener('click',()=
 }));
 """
 
+HUB_UPD_JS = """
+(function(){
+  var b = document.getElementById('updchk'), out = document.getElementById('updres');
+  if (!b) return;
+  function tok() {
+    var e = document.querySelector('.mask[data-token], [data-token]');
+    return e ? (e.getAttribute('data-token') || '') : '';
+  }
+  function jfetch(method) {
+    return fetch('/api/update', { method: method, headers: { 'X-Bridge-Token': tok() } }).then(function(r){ return r.json(); });
+  }
+  b.addEventListener('click', function(){
+    b.disabled = true; out.textContent = 'проверяю…';
+    jfetch('GET').then(function(j){
+      if (j.available) {
+        out.innerHTML = 'доступно ' + j.latest + ' (сейчас ' + j.current + ') ';
+        var g = document.createElement('button');
+        g.className = 'btn mini primary'; g.type = 'button'; g.textContent = 'обновить';
+        g.onclick = function(){
+          out.textContent = 'скачиваю и ставлю ' + j.latest + '…';
+          jfetch('POST').then(function(x){
+            out.textContent = x.ok ? (x.updated ? 'обновлено до ' + x.latest + ' — мост перезапускается…' : 'уже последняя версия')
+                                   : ('ошибка: ' + (x.error || ''));
+          }).catch(function(e){ out.textContent = 'ошибка: ' + e; });
+        };
+        out.appendChild(g);
+      } else {
+        out.textContent = j.latest ? ('последняя версия (' + j.current + ')') : ('не удалось узнать, сейчас ' + j.current);
+      }
+      b.disabled = false;
+    }).catch(function(e){ out.textContent = 'ошибка: ' + e; b.disabled = false; });
+  });
+})();
+"""
+
 COPY_ICON = ('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" '
              'stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/>'
              '<path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>')
@@ -1020,7 +1240,17 @@ async def local_info(request: Request, token: str | None = None, t: str | None =
     if not OWNER:
         raise HTTPException(404, "not found")
     if not _is_owner_request(request, token, t):
-        raise HTTPException(404, "not found")
+        # Ссылка вида /local#token=…: фрагмент сервер не видит — отдаём пустую страницу,
+        # она меняет токен на cookie и перезагружает /local (тот же приём, что на главной).
+        return HTMLResponse("""<!doctype html><meta charset="utf-8"><title>Assi Hub</title>
+<script>
+if (location.hash.indexOf('token=') >= 0) {
+  var _t = location.hash.slice(location.hash.indexOf('token=') + 6).split('&')[0];
+  fetch('/api/auth', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({token:_t})})
+    .then(function(r){ if (r.ok) location.replace('/local'); else document.body.textContent = '404 Not Found'; })
+    .catch(function(){ document.body.textContent = '404 Not Found'; });
+} else { document.body.textContent = '404 Not Found'; }
+</script>""")
 
     from html import escape
     cards = []
@@ -1109,10 +1339,12 @@ async def local_info(request: Request, token: str | None = None, t: str | None =
 <footer>
   <b>Приложение:</b> адрес — строка «адрес сервера», токен — кнопкой «копировать». {apk_note}<br>
   <b>Та же сеть без туннеля:</b> {f'http://{escape(lan)}:{BIND[1]} — если телефон в одном Wi-Fi с ноутом.' if lan else 'нет сетевого адреса.'}<br>
+  <b>Мост:</b> версия {APP_VERSION} · <button class="btn mini" id="updchk" type="button">проверить обновление</button> <span id="updres"></span><br>
   <b>Наружу:</b> через cloudflared-туннель, домены вида https://assi.assi.pro.
 </footer>
 </div><div id="toast" class="toast"></div>
 <script>{HUB_JS}</script>
+<script>{HUB_UPD_JS}</script>
 <script>
 if (location.hash.indexOf('token=') >= 0) {{
   var _t = location.hash.slice(location.hash.indexOf('token=') + 6).split('&')[0];

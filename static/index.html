@@ -471,7 +471,7 @@ async function startWithToken(value) {
     nodes = [];
     $('log').innerHTML = '';
     await exchangeCookie();
-    refresh(); loadSessions(); openStream();
+    refresh(); loadSessions(); openStream(); outboxMark(); flushOutbox();
   } catch (e) {
     if (msg) msg.textContent = 'не удалось проверить: ' + (e.message || e);
   }
@@ -492,11 +492,11 @@ async function api(path, opts = {}) {
       const r = await fetch(path, { ...opts, signal: ctl.signal, headers: { 'X-Bridge-Token': token, ...(opts.headers || {}) } });
       clearTimeout(t);
       if (r.status === 401) { localStorage.removeItem('token'); showSetup(true); throw new Error('токен'); }
-      if (!r.ok) throw new Error((await r.text()).slice(0, 300));
+      if (!r.ok) { const err = new Error((await r.text()).slice(0, 300)); err.status = r.status; throw err; }
       netOk();
       return r.json();
     } catch (e) {
-      if (e.message === 'токен') throw e;
+      if (e.message === 'токен' || e.status) throw e;
       lastErr = e;
       if (attempt < 3) await new Promise(res => setTimeout(res, 1000 * (attempt + 1) * 2));
     }
@@ -747,11 +747,81 @@ async function send() {
     await api('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                              body: JSON.stringify({ text, files: files.map(f => f.path) }) });
   } catch (e) {
+    if (!e.status && e.message !== 'токен') {
+      // нет связи — не теряем сообщение: кладём в очередь, отправим, когда связь вернётся
+      const item = { id: 'o' + Date.now() + Math.random().toString(36).slice(2, 6),
+                     text, files: files.map(f => f.path), ts: Date.now() };
+      const q = outboxLoad(); q.push(item); outboxSave(q);
+      markQueued(gn, item.id);
+      streaming = null; busy = false;
+      setStat('нет связи — в очереди: ' + q.length, false);
+      return;
+    }
     const err = makeNode({ id: 'err:' + Date.now(), role: 'assistant', error: e.message });
     paintNode(err, { role: 'assistant', error: e.message });
     nodes.push(err); log.appendChild(err);
     streaming = null; busy = false; setStat('ошибка', false);
   }
+}
+
+/* ---------- очередь сообщений при оффлайне ---------- */
+const OUTBOX_KEY = 'assi_outbox';
+function outboxLoad() { try { return JSON.parse(localStorage.getItem(OUTBOX_KEY) || '[]'); } catch (_) { return []; } }
+function outboxSave(q) { try { localStorage.setItem(OUTBOX_KEY, JSON.stringify(q)); } catch (_) {} }
+function markQueued(node, id) {
+  node._out = id;
+  const old = node.querySelector('.qued'); if (old) old.remove();
+  const s = document.createElement('div');
+  s.className = 'qued';
+  s.style.cssText = 'font-size:11px;opacity:.65;margin-top:4px';
+  s.textContent = '⏳ в очереди — отправится, когда появится связь';
+  node.appendChild(s);
+}
+function outboxMark() {
+  outboxLoad().forEach(it => {
+    if (nodes.some(n => n._out === it.id)) return;
+    const guess = { role: 'user', text: it.text, files: it.files || [] };
+    const n = makeNode(guess);
+    paintNode(n, guess);
+    markQueued(n, it.id);
+    nodes.push(n); log.appendChild(n);
+  });
+}
+let flushingOut = false;
+async function flushOutbox() {
+  if (flushingOut || !token) return;
+  if (!outboxLoad().length) return;
+  flushingOut = true;
+  try {
+    for (;;) {
+      const cur = outboxLoad();
+      if (!cur.length) break;
+      const it = cur[0];
+      try {
+        await api('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                 body: JSON.stringify({ text: it.text, files: it.files || [] }) });
+      } catch (e) {
+        if (e.status && e.status !== 401 && e.status < 500) {
+          outboxSave(outboxLoad().filter(x => x.id !== it.id));
+          const err = makeNode({ id: 'err:' + Date.now(), role: 'assistant', error: e.message });
+          paintNode(err, { role: 'assistant', error: e.message });
+          nodes.push(err); log.appendChild(err);
+          continue;
+        }
+        break;   // связи нет или сервер лежит — попробуем позже
+      }
+      outboxSave(outboxLoad().filter(x => x.id !== it.id));
+      const n = nodes.find(n => n._out === it.id);
+      if (n) { nodes = nodes.filter(x => x !== n); if (n.parentNode) n.remove(); }
+    }
+    if (!outboxLoad().length) {
+      outboxMark();
+      refresh();
+      if (!busy) setStat('ждёт', false);
+    } else {
+      setStat('нет связи — в очереди: ' + outboxLoad().length, false);
+    }
+  } finally { flushingOut = false; }
 }
 
 /* ---------- поток ответа (SSE) ---------- */
@@ -1340,7 +1410,40 @@ async function checkOwner() {
   } catch (_) {}
 }
 
-if (token) { (async () => { await exchangeCookie(); refresh(); openStream(); loadSessions(); checkOwner(); })(); }
+function verCmp(a, b) {
+  const pa = String(a).split(/[.\-+]/).map(x => parseInt(x, 10) || 0);
+  const pb = String(b).split(/[.\-+]/).map(x => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+/* автообновление APK: спрашиваем у моста последнюю версию с GitHub Releases */
+async function checkApkUpdate() {
+  if (!(window.AssiNative && AssiNative.download)) return;
+  try {
+    const r = await api('/api/apk-latest');
+    if (!r || !r.version) return;
+    let cur = '';
+    try { if (AssiNative.version) cur = String(AssiNative.version() || ''); } catch (_) {}
+    if (!cur) {
+      cur = localStorage.getItem('assi_app_ver') || '';
+      if (!cur) { localStorage.setItem('assi_app_ver', r.version); return; }
+    }
+    if (verCmp(r.version, cur) > 0) {
+      if (localStorage.getItem('assi_apk_dl') === r.version) return;
+      localStorage.setItem('assi_apk_dl', r.version);
+      toast('Скачиваю обновление приложения ' + r.version);
+      try { AssiNative.download(r.url, 'assi-' + r.version + '.apk'); } catch (_) {}
+      logc('apk update: ' + r.version);
+    }
+  } catch (_) {}
+}
+
+if (token) { (async () => { await exchangeCookie(); refresh(); openStream(); loadSessions(); checkOwner(); outboxMark(); flushOutbox(); checkApkUpdate(); })(); }
+setInterval(() => { if (token && outboxLoad().length) flushOutbox(); }, 15000);
 setInterval(() => { if (token) refresh(); }, 2000);
 setInterval(() => { if (token && !document.hidden) loadSessions(); }, 15000);
 setInterval(() => {
@@ -1353,7 +1456,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 /* Связь вернулась по мнению системы — сразу пробуем заново */
-window.addEventListener('online', () => { if (token) { _netState = true; refresh(); openStream(); } });
+window.addEventListener('online', () => { if (token) { _netState = true; refresh(); openStream(); flushOutbox(); } });
 
 /* Тап по статусу — ручное переподключение: переоткрываем поток и, если совсем всё, перезагружаем страницу */
 $('stat').style.cursor = 'pointer';
