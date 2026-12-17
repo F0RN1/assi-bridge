@@ -883,7 +883,9 @@ function openStream() {
     }
     if (e.type === 'bridge.error') {
       busy = false;
-      setStat('поток недоступен', false);
+      const m = (e.data && e.data.message) || 'поток недоступен';
+      setStat('ошибка связи', false);
+      try { toast(m); } catch (_) {}
     }
   };
   esrc.onerror = () => { /* EventSource сам переподключается */ };

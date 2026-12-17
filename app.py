@@ -24,9 +24,65 @@ PUBLIC_URL = os.environ.get("ASSI_PUBLIC_URL", "https://assi.assi.pro")
 # Гостевые экземпляры (friend, slava) получают лишь чат: без проводника, питания и очереди файлов.
 OWNER = INSTANCE == "assi"
 MODEL = {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 STARTED = time.time()
-AGENT = "build"
+DEFAULT_AGENT = os.environ.get("ASSI_AGENT", "build")
+AGENT = DEFAULT_AGENT
+AGENTS_FALLBACK = ["build", "plan"]
+PROMPT_TIMEOUT = 30.0        # сколько ждём постановку промпта в OpenCode, сек
+PROMPT_TRIES = 3             # повторы с паузами 1, 2, 4 с
+STREAM_CONNECT_TIMEOUT = 10.0
+STREAM_TRIES = 5             # попыток переподключить SSE к OpenCode
+STREAM_IDLE = 20.0           # если тишина дольше — ping и проверка очереди событий
+_BRIDGE_EVENTS: list[dict] = []   # события от моста, которые отдаём в SSE
+
+
+def current_agent() -> str:
+    return str(state.get("agent") or AGENT).strip() or AGENT
+
+
+def _clean_agent(name) -> str:
+    """Допустимое имя агента: латиница/цифры/._-, до 40 символов."""
+    s = str(name or "").strip()
+    return s if len(s) <= 40 and re.fullmatch(r"[A-Za-z0-9_.\-]+", s) else ""
+
+
+async def list_agents() -> list[str]:
+    """Имена агентов OpenCode (build, plan, custom…). Недоступно — базовый список."""
+    names: list[str] = []
+    # Без ensure_server(): не ждём запуск OpenCode — нужен лишь быстрый список имён.
+    for path in ("/api/agent", "/agent"):
+        try:
+            r = await api.get(path, timeout=5)
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            data = data.get("data") if isinstance(data, dict) else data
+            for a in data or []:
+                n = a.get("name") if isinstance(a, dict) else str(a)
+                if n and n not in names:
+                    names.append(n)
+            if names:
+                break
+        except Exception:
+            continue
+    for n in AGENTS_FALLBACK + [current_agent()]:
+        if n and n not in names:
+            names.append(n)
+    return names
+
+
+def push_bridge_event(message: str, kind: str = "bridge.error") -> None:
+    """Событие моста для телефона (отдаётся в потоке /api/stream)."""
+    _BRIDGE_EVENTS.append({"type": kind, "data": {"message": message}})
+    if len(_BRIDGE_EVENTS) > 20:
+        del _BRIDGE_EVENTS[:-20]
+
+
+def drain_bridge_events() -> list[dict]:
+    out = list(_BRIDGE_EVENTS)
+    _BRIDGE_EVENTS.clear()
+    return out
 WORKDIR = str(Path.home())
 # Какие кнопки питания реально включены на этом сервере.
 # shutdown/reboot — только когда на машине заведомо работают права и политика; по умолчанию выключены.
@@ -111,7 +167,7 @@ async def ensure_session() -> str:
         if r.status_code == 200:
             return sid
     r = await api.post("/api/session", json={
-        "title": "Телефон", "agent": AGENT, "model": MODEL,
+        "title": "Телефон", "agent": current_agent(), "model": MODEL,
         "location": {"directory": WORKDIR},
     })
     r.raise_for_status()
@@ -516,6 +572,35 @@ async def apk_latest(request: Request, token: str | None = Header(default=None, 
     return res
 
 
+@app.get("/api/settings")
+async def settings_get(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    """Текущие настройки агента: какой агент используется и какие есть."""
+    auth(request, token)
+    return {"agent": current_agent(), "agents": await list_agents(),
+            "auto_update": bool(state.get("auto_update", True)),
+            "model": state.get("model") or MODEL}
+
+
+@app.post("/api/settings")
+async def settings_set(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    """Сменить агента по умолчанию (build / plan / guest / свой) и автообновление."""
+    auth(request, token)
+    body = await request.json()
+    changed: dict = {}
+    if "agent" in body:
+        a = _clean_agent(body.get("agent"))
+        if not a:
+            raise HTTPException(400, "bad agent")
+        state["agent"] = a
+        changed["agent"] = a
+    if "auto_update" in body:
+        state["auto_update"] = bool(body.get("auto_update"))
+        changed["auto_update"] = state["auto_update"]
+    if changed:
+        save_state()
+    return {"ok": True, **changed}
+
+
 # --- Управление питанием -------------------------------------------------
 # WOL: Magic Packet на MAC Wi-Fi адаптера, чтобы разбудить уснувший ноут с телефона.
 WOL_MAC = "30-E3-A4-D4-DD-2A"
@@ -634,13 +719,27 @@ async def chat(request: Request, token: str | None = Header(default=None, alias=
     sid = await ensure_session()
     # Асинхронно: не ждём постановку промпта, чтобы телефон не держал долгий запрос
     # (мобильные сети режут длинные соединения — отсюда Failed to fetch).
+    # Повторяем до PROMPT_TRIES раз с нарастающей паузой; 4xx (кроме 429) не повторяем.
     async def _send():
-        try:
-            r = await api.post(f"/api/session/{sid}/prompt", json={"text": text})
-            if r.status_code >= 400:
-                logc_local(f"prompt error: {r.status_code} {r.text[:200]}")
-        except Exception as e:
-            logc_local(f"prompt exception: {e}")
+        delay, err, attempt = 1.0, "", 0
+        for attempt in range(1, PROMPT_TRIES + 1):
+            try:
+                r = await api.post(f"/api/session/{sid}/prompt", json={"text": text},
+                                   timeout=PROMPT_TIMEOUT)
+                if r.status_code < 400:
+                    if attempt > 1:
+                        logc_local(f"prompt ok с попытки {attempt}")
+                    return
+                err = f"{r.status_code} {r.text[:200]}"
+                if 400 <= r.status_code < 500 and r.status_code != 429:
+                    break
+            except Exception as e:
+                err = str(e)
+            logc_local(f"prompt попытка {attempt}/{PROMPT_TRIES}: {err}")
+            if attempt < PROMPT_TRIES:
+                await asyncio.sleep(delay)
+                delay *= 2
+        push_bridge_event(f"не удалось отправить сообщение: {err}")
     asyncio.create_task(_send())
     return {"ok": True}
 
@@ -701,32 +800,68 @@ async def stream(request: Request, t: str | None = None):
         raise HTTPException(401, "bad token")
     sid = await ensure_session()
 
+    def sse(obj: dict) -> str:
+        return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+
     async def gen():
         params = [("types", e) for e in STREAM_EVENTS]
-        c = httpx.AsyncClient(base_url=f"http://127.0.0.1:{OPENCODE_PORT}", timeout=None,
-                              auth=("opencode", state.get("password")))
-        try:
-            async with c.stream("GET", "/api/event", params=params) as r:
-                if r.status_code != 200:
-                    yield 'data: ' + json.dumps({"type": "bridge.error", "data": {"message": f"upstream {r.status_code}"}}, ensure_ascii=False) + "\n\n"
-                    return
-                async for line in r.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    try:
-                        ev = json.loads(line[5:].strip())
-                    except Exception:
-                        continue
-                    data = ev.get("data") or {}
-                    if data.get("sessionID") not in (None, sid):
-                        continue
-                    yield "data: " + json.dumps({"type": ev.get("type"), "data": data}, ensure_ascii=False) + "\n\n"
-                    if await request.is_disconnected():
-                        break
-        except Exception as e:
-            yield 'data: ' + json.dumps({"type": "bridge.error", "data": {"message": str(e)}}, ensure_ascii=False) + "\n\n"
-        finally:
-            await c.aclose()
+        timeout = httpx.Timeout(connect=STREAM_CONNECT_TIMEOUT, read=None,
+                                write=STREAM_CONNECT_TIMEOUT, pool=STREAM_CONNECT_TIMEOUT)
+        for ev in drain_bridge_events():
+            yield sse(ev)
+        for attempt in range(1, STREAM_TRIES + 1):
+            c = httpx.AsyncClient(base_url=f"http://127.0.0.1:{OPENCODE_PORT}",
+                                  timeout=timeout, auth=("opencode", state.get("password")))
+            try:
+                async with c.stream("GET", "/api/event", params=params) as r:
+                    if r.status_code != 200:
+                        msg = f"upstream {r.status_code}"
+                        if r.status_code >= 500 or r.status_code == 429:
+                            raise RuntimeError(msg)
+                        yield sse({"type": "bridge.error", "data": {"message": msg}})
+                        return
+                    ait = r.aiter_lines()
+                    while True:
+                        if await request.is_disconnected():
+                            return
+                        try:
+                            line = await asyncio.wait_for(ait.__anext__(), STREAM_IDLE)
+                        except asyncio.TimeoutError:
+                            for ev in drain_bridge_events():
+                                yield sse(ev)
+                            yield ": ping\n\n"
+                            continue
+                        except StopAsyncIteration:
+                            break
+                        for ev in drain_bridge_events():
+                            yield sse(ev)
+                        if not line.startswith("data:"):
+                            continue
+                        try:
+                            ev = json.loads(line[5:].strip())
+                        except Exception:
+                            continue
+                        data = ev.get("data") or {}
+                        if data.get("sessionID") not in (None, sid):
+                            continue
+                        yield sse({"type": ev.get("type"), "data": data})
+                # поток закрылся со стороны OpenCode — пробуем переподключиться
+                logc_local(f"stream закрыт апстримом (попытка {attempt}/{STREAM_TRIES})")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logc_local(f"stream ошибка (попытка {attempt}/{STREAM_TRIES}): {e}")
+            finally:
+                await c.aclose()
+            if await request.is_disconnected():
+                return
+            if attempt < STREAM_TRIES:
+                yield ": reconnect\n\n"
+                await asyncio.sleep(min(2 ** (attempt - 1), 8))
+            else:
+                yield sse({"type": "bridge.error",
+                           "data": {"message": "поток недоступен — переподключаюсь"}})
+                return
 
     return StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -777,8 +912,9 @@ async def session_new(request: Request, token: str | None = Header(default=None,
     except Exception:
         pass
     title = (body.get("title") or "").strip() or "Телефон " + datetime.datetime.now().strftime("%d.%m %H:%M")
+    agent = _clean_agent(body.get("agent")) or current_agent()
     r = await api.post("/api/session", json={
-        "title": title, "agent": AGENT, "model": MODEL,
+        "title": title, "agent": agent, "model": MODEL,
         "location": {"directory": WORKDIR},
     })
     if r.status_code >= 400:
@@ -1185,6 +1321,34 @@ HUB_UPD_JS = """
 })();
 """
 
+HUB_SET_JS = """
+(function(){
+  var sel = document.getElementById('agset'), out = document.getElementById('agres');
+  if (!sel) return;
+  function tok() {
+    var e = document.querySelector('.mask[data-token], [data-token]');
+    return e ? (e.getAttribute('data-token') || '') : '';
+  }
+  fetch('/api/settings', {headers: {'X-Bridge-Token': tok()}}).then(function(r){ return r.json(); }).then(function(j){
+    if (!j || !j.agents) return;
+    sel.innerHTML = '';
+    j.agents.forEach(function(a){
+      var o = document.createElement('option');
+      o.value = a; o.textContent = a; if (a === j.agent) o.selected = true;
+      sel.appendChild(o);
+    });
+  }).catch(function(){});
+  sel.addEventListener('change', function(){
+    if (out) out.textContent = 'сохраняю…';
+    fetch('/api/settings', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Bridge-Token': tok()},
+                            body: JSON.stringify({agent: sel.value})})
+      .then(function(r){ return r.json(); })
+      .then(function(j){ if (out) out.textContent = j.ok ? ('сохранено: ' + j.agent) : ('ошибка: ' + (j.detail || '')); })
+      .catch(function(e){ if (out) out.textContent = 'ошибка: ' + e; });
+  });
+})();
+"""
+
 COPY_ICON = ('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" '
              'stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/>'
              '<path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>')
@@ -1340,11 +1504,13 @@ if (location.hash.indexOf('token=') >= 0) {
   <b>Приложение:</b> адрес — строка «адрес сервера», токен — кнопкой «копировать». {apk_note}<br>
   <b>Та же сеть без туннеля:</b> {f'http://{escape(lan)}:{BIND[1]} — если телефон в одном Wi-Fi с ноутом.' if lan else 'нет сетевого адреса.'}<br>
   <b>Мост:</b> версия {APP_VERSION} · <button class="btn mini" id="updchk" type="button">проверить обновление</button> <span id="updres"></span><br>
+  <b>Агент по умолчанию:</b> <select id="agset" style="background:#1a1a20;color:inherit;border:1px solid #333;border-radius:6px;padding:3px 6px;font:inherit"><option>{escape(current_agent())}</option></select> <span id="agres"></span><br>
   <b>Наружу:</b> через cloudflared-туннель, домены вида https://assi.assi.pro.
 </footer>
 </div><div id="toast" class="toast"></div>
 <script>{HUB_JS}</script>
 <script>{HUB_UPD_JS}</script>
+<script>{HUB_SET_JS}</script>
 <script>
 if (location.hash.indexOf('token=') >= 0) {{
   var _t = location.hash.slice(location.hash.indexOf('token=') + 6).split('&')[0];
