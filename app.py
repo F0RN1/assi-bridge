@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 import dpapi
+import group
 
 ROOT = Path(__file__).parent
 # Все журналы — в bridge\logs\ (создаётся при старте).
@@ -25,7 +26,7 @@ PUBLIC_URL = os.environ.get("ASSI_PUBLIC_URL", "https://assi.assi.pro")
 # Гостевые экземпляры (friend, slava) получают лишь чат: без проводника, питания и очереди файлов.
 OWNER = INSTANCE == "assi"
 MODEL = {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.6.0"
 STARTED = time.time()
 DEFAULT_AGENT = os.environ.get("ASSI_AGENT", "build")
 AGENT = DEFAULT_AGENT
@@ -160,8 +161,26 @@ async def ensure_server() -> None:
     raise RuntimeError("не удалось получить пароль opencode serve")
 
 
-async def ensure_session() -> str:
+async def ensure_session(p: dict | None = None) -> str:
     await ensure_server()
+    if p is not None and not p.get("owner"):
+        d = group.load()
+        if d is None:
+            raise HTTPException(403, "группа не настроена")
+        name = p.get("name") or "guest"
+        cur = group.get_current_session(d, name)
+        if cur:
+            r = await api.get(f"/api/session/{cur}")
+            if r.status_code == 200:
+                return cur
+        r = await api.post("/api/session", json={
+            "title": f"Группа · {name}", "agent": "guest", "model": MODEL,
+            "location": {"directory": str(group.sandbox(name))},
+        })
+        r.raise_for_status()
+        sid = r.json()["data"]["id"]
+        group.set_current_session(d, name, sid)
+        return sid
     sid = state.get("session_id")
     if sid:
         r = await api.get(f"/api/session/{sid}")
@@ -241,7 +260,23 @@ def journal(request: Request, who: str, action: str, detail: str = "") -> None:
 
 
 COOKIE_NAME = "assi_token"
+MEMBER_COOKIE = "assi_member"
 COOKIE_AGE = 60 * 60 * 24 * 30   # 30 дней
+
+
+def _principal_for(t: str, member_hint: str = "") -> dict | None:
+    """Владелец — по токену своего моста; иначе участник группы / гость по групповому токену."""
+    t = (t or "").strip()
+    if not t:
+        return None
+    if secrets.compare_digest(t, TOKEN):
+        return {"who": "owner", "name": "owner", "owner": True, "allow_pc": True, "role": "owner"}
+    return group.find_principal(t, member_hint)
+
+
+def _member_hint(request: Request) -> str:
+    return (request.headers.get("X-Group-Member") or request.cookies.get(MEMBER_COOKIE)
+            or request.query_params.get("member") or "").strip()
 
 
 @app.post("/api/auth")
@@ -252,25 +287,35 @@ async def auth_exchange(request: Request):
     left = _auth_blocked(ip)
     if left:
         raise HTTPException(429, f"слишком много попыток, подожди {left} с")
-    t = ""
+    t, mname = "", ""
     try:
         body = await request.json()
         if isinstance(body, dict):
             t = str(body.get("token") or "")
+            mname = str(body.get("name") or body.get("member") or "")
     except Exception:
         pass
     t = (t or request.headers.get("X-Bridge-Token") or "").strip().strip(" \t\r\n\"'`«»")
     if "token=" in t:
         t = t[t.index("token=") + 6:].split("&")[0]
-    if not t or t != TOKEN:
+    principal = _principal_for(t, mname or _member_hint(request)) if t else None
+    if principal is None:
         blocked = _auth_failed(ip)
         logc_local(f"401 /api/auth ip={ip}" + (" AUTH_BLOCK" if blocked else ""))
         raise HTTPException(401, "bad token")
     _auth_ok(ip)
-    resp = JSONResponse({"ok": True, "owner": OWNER})
+    try:
+        request.state.principal = principal
+    except Exception:
+        pass
+    resp = JSONResponse({"ok": True, "owner": principal["owner"], "who": principal["who"],
+                         "name": principal["name"], "owner_pc": OWNER})
     secure = (request.headers.get("x-forwarded-proto") == "https") or request.url.scheme == "https"
-    resp.set_cookie(COOKIE_NAME, TOKEN, max_age=COOKIE_AGE, path="/",
+    resp.set_cookie(COOKIE_NAME, t, max_age=COOKIE_AGE, path="/",
                     httponly=True, samesite="lax", secure=secure)
+    if principal["who"] != "owner" and principal.get("name"):
+        resp.set_cookie(MEMBER_COOKIE, principal["name"], max_age=COOKIE_AGE, path="/",
+                        httponly=True, samesite="lax", secure=secure)
     return resp
 
 
@@ -284,14 +329,14 @@ def auth(request: Request, token: str | None = Header(default=None, alias="X-Bri
     if "token=" in t:
         t = t[t.index("token=") + 6:].split("&")[0]
     t = t.strip(" \t\r\n\"'`«»")
-    if t != TOKEN:
+    principal = _principal_for(t, _member_hint(request))
+    if principal is None:
         ua = request.headers.get("user-agent", "")[:60]
         got = (t or "")[:6] + "…" if t else "пусто"
         blocked = _auth_failed(ip)
         logc_local(f"401 {request.url.path} ip={ip} ua={ua} token={got} len={len(t or '')}" + (" AUTH_BLOCK" if blocked else ""))
         raise HTTPException(401, "bad token")
     _auth_ok(ip)
-    principal = {"who": "owner", "name": "owner", "owner": True}
     try:
         request.state.principal = principal
     except Exception:
@@ -323,8 +368,13 @@ async def _journal_mw(request: Request, call_next):
 
 
 @app.get("/api/ping")
-async def ping():
-    return {"ok": True, "owner": OWNER, "instance": INSTANCE, "name": state.get("name") or INSTANCE}
+async def ping(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    t = (token or request.query_params.get("token") or request.cookies.get(COOKIE_NAME) or "").strip()
+    p = _principal_for(t, _member_hint(request)) if t else None
+    return {"ok": True, "owner": bool(p and p.get("owner")) and OWNER, "owner_pc": OWNER,
+            "instance": INSTANCE, "name": state.get("name") or INSTANCE,
+            "guest": bool(p and not p.get("owner")),
+            "guest_name": p.get("name") if p and not p.get("owner") else ""}
 
 
 def _spawn_assi(action: str, delay: int = 2) -> None:
@@ -526,8 +576,26 @@ async def _watch_loop() -> None:
         await asyncio.sleep(60)
 
 
+GUEST_AGENT_SRC = ROOT / "guest-agent.md"
+
+
+def ensure_guest_agent() -> None:
+    """Кладёт агента guest (песочница группы) в конфиг OpenCode, если его там нет/он устарел."""
+    try:
+        if not GUEST_AGENT_SRC.exists():
+            return
+        dst = Path.home() / ".config" / "opencode" / "agents" / "guest.md"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        src = GUEST_AGENT_SRC.read_text("utf-8")
+        if not dst.exists() or dst.read_text("utf-8", errors="replace") != src:
+            dst.write_text(src, "utf-8")
+    except Exception as e:
+        watch_log(f"guest-agent: {e}")
+
+
 @app.on_event("startup")
 async def _on_startup() -> None:
+    ensure_guest_agent()
     asyncio.create_task(_watch_loop())
     asyncio.create_task(_reminder_loop())
 
@@ -710,7 +778,7 @@ async def clientlog_read(request: Request, token: str | None = Header(default=No
 
 @app.post("/api/chat")
 async def chat(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
-    auth(request, token)
+    p = auth(request, token)
     body = await request.json()
     text = (body.get("text") or "").strip()
     files = body.get("files") or []
@@ -718,7 +786,7 @@ async def chat(request: Request, token: str | None = Header(default=None, alias=
         text += "\n\nФайлы (пользователь прислал с телефона, пути локальные):\n" + "\n".join(f"- {f}" for f in files)
     if not text:
         raise HTTPException(400, "empty")
-    sid = await ensure_session()
+    sid = await ensure_session(p)
     # Асинхронно: не ждём постановку промпта, чтобы телефон не держал долгий запрос
     # (мобильные сети режут длинные соединения — отсюда Failed to fetch).
     # Повторяем до PROMPT_TRIES раз с нарастающей паузой; 4xx (кроме 429) не повторяем.
@@ -798,9 +866,14 @@ STREAM_EVENTS = [
 async def stream(request: Request, t: str | None = None):
     """Прокси SSE от OpenCode: телефон видит ответ по мере генерации."""
     given = (t or request.cookies.get(COOKIE_NAME) or "").strip().strip(" \t\r\n\"'`«»")
-    if not given or not secrets.compare_digest(given, TOKEN):
+    p = _principal_for(given, _member_hint(request))
+    if p is None:
         raise HTTPException(401, "bad token")
-    sid = await ensure_session()
+    try:
+        request.state.principal = p
+    except Exception:
+        pass
+    sid = await ensure_session(p)
 
     def sse(obj: dict) -> str:
         return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
@@ -871,8 +944,8 @@ async def stream(request: Request, t: str | None = None):
 
 @app.get("/api/history")
 async def history(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
-    auth(request, token)
-    sid = await ensure_session()
+    p = auth(request, token)
+    sid = await ensure_session(p)
     r = await api.get(f"/api/session/{sid}/message", params={"order": "asc"})
     r.raise_for_status()
     info = await api.get(f"/api/session/{sid}")
@@ -883,8 +956,8 @@ async def history(request: Request, token: str | None = Header(default=None, ali
 @app.get("/api/sessions")
 async def sessions(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
     """Список чатов в OpenCode: свежие сверху."""
-    auth(request, token)
-    await ensure_session()
+    p = auth(request, token)
+    await ensure_session(p)
     r = await api.get("/api/session")
     r.raise_for_status()
     items = r.json()
@@ -900,20 +973,43 @@ async def sessions(request: Request, token: str | None = Header(default=None, al
             "agent": s.get("agent"),
         })
     out.sort(key=lambda s: s["updated"], reverse=True)
+    if not p.get("owner"):
+        d = group.load() or {}
+        name = p.get("name") or "guest"
+        allowed = set(group.member_sessions(d, name))
+        out = [s for s in out if s["id"] in allowed]
+        return {"sessions": out[:60], "current": group.get_current_session(d, name),
+                "guest": True, "name": name}
     return {"sessions": out[:60], "current": state.get("session_id")}
 
 
 @app.post("/api/session/new")
 async def session_new(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
     """Новый чат."""
-    auth(request, token)
+    p = auth(request, token)
     await ensure_server()
     body = {}
     try:
         body = await request.json()
     except Exception:
         pass
-    title = (body.get("title") or "").strip() or "Телефон " + datetime.datetime.now().strftime("%d.%m %H:%M")
+    title = (body.get("title") or "").strip()
+    if not p.get("owner"):
+        d = group.load()
+        if d is None:
+            raise HTTPException(403, "группа не настроена")
+        name = p.get("name") or "guest"
+        title = title or f"Группа · {name}"
+        r = await api.post("/api/session", json={
+            "title": title, "agent": "guest", "model": MODEL,
+            "location": {"directory": str(group.sandbox(name))},
+        })
+        if r.status_code >= 400:
+            raise HTTPException(502, r.text[:300])
+        sid = r.json()["data"]["id"]
+        group.set_current_session(d, name, sid)
+        return {"ok": True, "session": sid, "title": title}
+    title = title or "Телефон " + datetime.datetime.now().strftime("%d.%m %H:%M")
     agent = _clean_agent(body.get("agent")) or current_agent()
     r = await api.post("/api/session", json={
         "title": title, "agent": agent, "model": MODEL,
@@ -929,17 +1025,26 @@ async def session_new(request: Request, token: str | None = Header(default=None,
 @app.post("/api/session/select")
 async def session_select(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
     """Переключиться на существующий чат."""
-    auth(request, token)
+    p = auth(request, token)
     body = await request.json()
     sid = body.get("id") or ""
     if not sid.startswith("ses_"):
         raise HTTPException(400, "bad session id")
     await ensure_server()
+    d = None
+    name = p.get("name") or "guest"
+    if not p.get("owner"):
+        d = group.load()
+        if d is None or sid not in group.member_sessions(d, name):
+            raise HTTPException(403, "чужой чат")
     r = await api.get(f"/api/session/{sid}")
     if r.status_code != 200:
         raise HTTPException(404, "нет такого чата")
-    state["session_id"] = sid
-    save_state()
+    if not p.get("owner"):
+        group.set_current_session(d, name, sid, add=False)
+    else:
+        state["session_id"] = sid
+        save_state()
     return {"ok": True, "session": sid}
 
 
@@ -961,6 +1066,150 @@ async def get_file(request: Request, path: str, t: str | None = None, token: str
     if not p.is_file():
         raise HTTPException(404, "нет файла")
     return FileResponse(p, media_type=MEDIA.get(p.suffix.lower()))
+
+
+# --- Группа ----------------------------------------------------------------
+# Групповой токен — общий: кто с ним пришёл, тот гость. Личный токен участника — тот же гость,
+# но со своим именем. Гостю — своя песочница server\group\<имя> и чтение хранилища Obsidian;
+# весь ПК — только если владелец включил участнику разрешение (только чтение).
+
+
+def _owner_principal(p: dict) -> None:
+    if not p.get("owner"):
+        raise HTTPException(403, "только владелец группы")
+
+
+@app.get("/api/group")
+async def group_info(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    p = auth(request, token)
+    d = group.load()
+    if d is None:
+        return {"exists": False, "is_owner": bool(p.get("owner"))}
+    members = []
+    for m in d["members"]:
+        t = m.get("token") or ""
+        members.append({"name": m["name"], "role": m.get("role"),
+                        "allow_pc": bool(m.get("allow_pc")),
+                        "token": t if p.get("owner") else "",
+                        "token_masked": ("•" * 8 + t[-4:]) if t else "",
+                        "sandbox": str(group.sandbox(m["name"])) if p.get("owner") else "",
+                        "joined": m.get("joined")})
+    return {"exists": True, "is_owner": bool(p.get("owner")), "name": d.get("name"),
+            "group_token": d["group_token"] if p.get("owner") else "",
+            "members": members,
+            "keys": group.keys_public(d),
+            "me": {"name": p.get("name"), "who": p.get("who"), "allow_pc": bool(p.get("allow_pc")),
+                   "sandbox": str(group.sandbox(p.get("name") or "guest")) if not p.get("owner") else ""}}
+
+
+@app.post("/api/group")
+async def group_create_endpoint(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    p = auth(request, token)
+    _owner_principal(p)
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:
+        pass
+    d = group.create(str(body.get("name") or "Группа"), owner_token=TOKEN)
+    return {"ok": True, "name": d["name"], "group_token": d["group_token"]}
+
+
+@app.post("/api/group/members")
+async def group_member_add(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    p = auth(request, token)
+    _owner_principal(p)
+    d = group.load()
+    if d is None:
+        raise HTTPException(400, "сначала создай группу")
+    body = await request.json()
+    try:
+        m = group.add_member(d, str(body.get("name") or ""))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "name": m["name"], "token": m["token"],
+            "sandbox": str(group.sandbox(m["name"])), "allow_pc": False}
+
+
+@app.delete("/api/group/members/{name}")
+async def group_member_del(name: str, request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    p = auth(request, token)
+    _owner_principal(p)
+    d = group.load()
+    if d is None:
+        raise HTTPException(400, "группы нет")
+    try:
+        m = group.remove_member(d, name)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    push_bridge_event(f"участник {m['name']} удалён из группы — групповой токен сменён", "group")
+    return {"ok": True, "removed": m["name"], "group_token": d["group_token"]}
+
+
+@app.post("/api/group/rotate")
+async def group_rotate_endpoint(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    p = auth(request, token)
+    _owner_principal(p)
+    d = group.load()
+    if d is None:
+        raise HTTPException(400, "группы нет")
+    t = group.rotate(d)
+    push_bridge_event("групповой токен сменён", "group")
+    return {"ok": True, "group_token": t}
+
+
+@app.post("/api/group/members/{name}/pc")
+async def group_member_pc(name: str, request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    p = auth(request, token)
+    _owner_principal(p)
+    d = group.load()
+    if d is None:
+        raise HTTPException(400, "группы нет")
+    body = await request.json()
+    allow = bool(body.get("allow"))
+    try:
+        m = group.set_allow_pc(d, name, allow)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    push_bridge_event(f"участник {m['name']}: доступ к ПК {'разрешён' if allow else 'закрыт'}", "group")
+    return {"ok": True, "name": m["name"], "allow_pc": m["allow_pc"]}
+
+
+@app.get("/api/group/keys")
+async def group_keys(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    p = auth(request, token)
+    d = group.load()
+    return {"exists": d is not None, "keys": group.keys_public(d) if d else []}
+
+
+@app.post("/api/group/keys")
+async def group_key_add(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    p = auth(request, token)
+    d = group.load()
+    if d is None:
+        raise HTTPException(400, "сначала создай группу")
+    body = await request.json()
+    try:
+        k = group.key_add(d, str(body.get("name") or ""), str(body.get("provider") or ""),
+                          str(body.get("key") or ""), p.get("name") or "owner")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "id": k["id"], "masked": group.mask_key(k["key"])}
+
+
+@app.delete("/api/group/keys/{kid}")
+async def group_key_del(kid: str, request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    p = auth(request, token)
+    d = group.load()
+    if d is None:
+        raise HTTPException(400, "группы нет")
+    cur = next((k for k in d["keys"] if k["id"] == kid), None)
+    if cur is None:
+        raise HTTPException(404, "нет такого ключа")
+    if not p.get("owner") and cur.get("by") != p.get("name"):
+        raise HTTPException(403, "только свой ключ")
+    group.key_del(d, kid)
+    return {"ok": True, "removed": kid}
 
 
 # ---------- файлы ПК -> телефон ----------
@@ -989,15 +1238,47 @@ def _fs_guard(raw: str) -> Path:
     return rp
 
 
+def _fs_guest(p: dict, raw: str) -> Path:
+    """Гость: только своя песочница; весь ПК — если владелец разрешил (чтение)."""
+    rp = Path(raw).expanduser().resolve()
+    try:
+        rp.relative_to(group.sandbox(p.get("name") or "guest").resolve())
+        return rp
+    except ValueError:
+        pass
+    if p.get("allow_pc"):
+        return _fs_guard(raw)
+    raise HTTPException(403, "только своя папка-песочница")
+
+
+def _fs_guest_write(p: dict, raw: str) -> Path:
+    """Гость пишет только в свою песочницу (даже с разрешённым просмотром ПК)."""
+    rp = Path(raw).expanduser().resolve()
+    try:
+        rp.relative_to(group.sandbox(p.get("name") or "guest").resolve())
+        return rp
+    except ValueError:
+        raise HTTPException(403, "писать можно только в свою песочницу")
+
+
 @app.get("/api/fs/list")
 async def fs_list(request: Request, path: str = "",
                   token: str | None = Header(default=None, alias="X-Bridge-Token"),
                   t: str | None = None):
     """Проводник по компьютеру: без path — список дисков и быстрых папок."""
     p = auth(request, token or t)
-    owner_only(p)
+    guest = not p.get("owner")
+    if not guest:
+        owner_only(p)
     if not path.strip():
         entries = []
+        if guest and not p.get("allow_pc"):
+            box = group.sandbox(p.get("name") or "guest").resolve()
+            return {"path": "", "parent": None, "entries": [
+                {"name": "Моя песочница", "path": str(box), "dir": True, "quick": True}]}
+        if guest:
+            box = group.sandbox(p.get("name") or "guest").resolve()
+            entries.append({"name": "Моя песочница", "path": str(box), "dir": True, "quick": True})
         if os.name == "nt":
             for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
                 d = Path(f"{letter}:\\")
@@ -1012,12 +1293,12 @@ async def fs_list(request: Request, path: str = "",
         entries.append({"name": "Домашняя папка", "path": str(home), "dir": True, "quick": True})
         return {"path": "", "parent": None, "entries": entries}
 
-    p = _fs_guard(path)
-    if not p.is_dir():
+    fp = _fs_guest(p, path) if guest else _fs_guard(path)
+    if not fp.is_dir():
         raise HTTPException(404, "нет такой папки")
     entries = []
     try:
-        for it in p.iterdir():
+        for it in fp.iterdir():
             try:
                 st = it.stat()
                 is_dir = it.is_dir()
@@ -1037,8 +1318,10 @@ async def fs_list(request: Request, path: str = "",
     except PermissionError:
         raise HTTPException(403, "нет доступа")
     entries.sort(key=lambda e: (not e["dir"], e["name"].casefold()))
-    parent = str(p.parent) if p.parent != p else None
-    return {"path": str(p), "parent": parent, "entries": entries[:800]}
+    parent = None
+    if not (guest and not p.get("allow_pc")):
+        parent = str(fp.parent) if fp.parent != fp else None
+    return {"path": str(fp), "parent": parent, "entries": entries[:800]}
 
 
 @app.get("/api/fs/download")
@@ -1046,12 +1329,15 @@ async def fs_download(request: Request, path: str, t: str | None = None,
                       token: str | None = Header(default=None, alias="X-Bridge-Token")):
     """Отдаёт файл с ПК на телефон (токен можно ?t= — так скачивает DownloadManager в приложении)."""
     p = auth(request, token or t)
-    owner_only(p)
-    p = _fs_guard(path)
-    if not p.is_file():
+    if p.get("owner"):
+        owner_only(p)
+        fp = _fs_guard(path)
+    else:
+        fp = _fs_guest(p, path)
+    if not fp.is_file():
         raise HTTPException(404, "нет файла")
-    return FileResponse(p, media_type=MEDIA.get(p.suffix.lower()),
-                        filename=p.name, headers={"X-Content-Type-Options": "nosniff"})
+    return FileResponse(fp, media_type=MEDIA.get(fp.suffix.lower()),
+                        filename=fp.name, headers={"X-Content-Type-Options": "nosniff"})
 
 
 @app.post("/api/fs/upload")
@@ -1059,8 +1345,11 @@ async def fs_upload(request: Request, path: str, file: UploadFile = File(...),
                     t: str | None = None, token: str | None = Header(default=None, alias="X-Bridge-Token")):
     """Кладёт файл с телефона прямо в выбранную папку компьютера — без участия агента."""
     p = auth(request, token or t)
-    owner_only(p)
-    dest = _fs_guard(path)
+    if p.get("owner"):
+        owner_only(p)
+        dest = _fs_guard(path)
+    else:
+        dest = _fs_guest_write(p, path)
     if not dest.is_dir():
         raise HTTPException(404, "нет такой папки")
     name = Path(file.filename or "file").name
@@ -1083,8 +1372,11 @@ async def fs_archive(request: Request, path: str, t: str | None = None,
                      token: str | None = Header(default=None, alias="X-Bridge-Token")):
     """Папка (или файл) с ПК одним архивом .zip на телефон."""
     p = auth(request, token or t)
-    owner_only(p)
-    src = _fs_guard(path)
+    if p.get("owner"):
+        owner_only(p)
+        src = _fs_guard(path)
+    else:
+        src = _fs_guest(p, path)
     if not src.exists():
         raise HTTPException(404, "нет такого пути")
     if src.is_file():
@@ -1231,7 +1523,6 @@ async def vault_list(request: Request, path: str = "",
                      t: str | None = None):
     """Папки и .md-заметки Obsidian (только внутри хранилища)."""
     p = auth(request, token or t)
-    owner_only(p)
     if not VAULT.is_dir():
         raise HTTPException(503, "хранилище Obsidian не найдено")
     vp = _vault_guard(path)
@@ -1265,7 +1556,6 @@ async def vault_note(request: Request, path: str,
                      t: str | None = None):
     """Текст markdown-заметки из хранилища."""
     p = auth(request, token or t)
-    owner_only(p)
     fp = _vault_guard(path)
     if not fp.is_file():
         raise HTTPException(404, "нет такой заметки")
@@ -1284,7 +1574,6 @@ async def vault_search(request: Request, q: str = "", limit: int = 30,
                        t: str | None = None):
     """Поиск по заметкам Obsidian; пустой q — последние изменённые."""
     p = auth(request, token or t)
-    owner_only(p)
     if not VAULT.is_dir():
         raise HTTPException(503, "хранилище Obsidian не найдено")
     q = (q or "").strip()
@@ -1784,6 +2073,86 @@ def _is_owner_request(request: Request, token: str | None = None,
     return bool(given) and secrets.compare_digest(given, TOKEN)
 
 
+HUB_GROUP_JS = """
+(function(){
+  var body=document.getElementById('gbody'), st=document.getElementById('gstate');
+  if(!body) return;
+  function tok(){ var e=document.querySelector('[data-token]'); return e?e.getAttribute('data-token')||'':''; }
+  function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, function(c){
+    return c==='&'?'&amp;':c==='<'?'&lt;':c==='>'?'&gt;':c==='"'?'&quot;':'&#39;'; }); }
+  function api(method, url, data){
+    var o={method:method, headers:{'X-Bridge-Token':tok()}};
+    if(data!==undefined){ o.headers['Content-Type']='application/json'; o.body=JSON.stringify(data); }
+    return fetch(url,o).then(function(r){
+      return r.json().then(function(j){ if(!r.ok) throw new Error(j.detail||('HTTP '+r.status)); return j; },
+        function(){ throw new Error('HTTP '+r.status); });
+    });
+  }
+  function toast2(t){ var el=document.getElementById('toast'); if(el){ el.textContent=t; el.classList.add('on'); clearTimeout(window._gt); window._gt=setTimeout(function(){el.classList.remove('on');},1600);} }
+  window.gCopy=function(v){ if(!v) return; if(navigator.clipboard) navigator.clipboard.writeText(v).catch(function(){}); toast2('скопировано'); };
+  var IN='background:#1a1a20;color:inherit;border:1px solid #333;border-radius:6px;padding:4px 8px;font:inherit';
+  function render(){
+    api('GET','/api/group').then(function(j){
+      if(!j.exists){
+        st.className='pill'; st.innerHTML='<i></i>не создана';
+        body.innerHTML='<p>Группы пока нет. Создай — появится общий токен, личные токены участников и песочницы.</p>'+
+          '<button class="btn mini primary" type="button" onclick="gCreate()">создать группу</button>';
+        return;
+      }
+      st.className='pill ok'; st.innerHTML='<i></i>'+esc(j.name);
+      var h='', me=j.me||{};
+      if(j.is_owner){
+        h+='<div class="field"><span class="k">групповой токен</span><span class="val"><code>'+esc(j.group_token)+'</code> '+
+           '<button class="btn mini" type="button" onclick="gCopy(\\''+esc(j.group_token)+'\\')">копировать</button> '+
+           '<button class="btn mini" type="button" onclick="gRotate()">сменить</button></span></div>';
+        h+='<table style="border-collapse:collapse;margin:8px 0;font:13px/1.5 var(--mono)"><tr><th style="text-align:left;padding:2px 8px 2px 0">участник</th><th style="text-align:left;padding:2px 8px 2px 0">личный токен</th><th style="text-align:left;padding:2px 8px 2px 0">песочница</th><th style="text-align:left;padding:2px 8px 2px 0">ПК</th><th></th></tr>';
+        (j.members||[]).forEach(function(m){
+          if(m.role==='owner'){
+            h+='<tr><td style="padding:2px 8px 2px 0">'+esc(m.name)+' <span style="color:var(--muted)">(владелец)</span></td><td colspan="4"></td></tr>';
+            return;
+          }
+          h+='<tr><td style="padding:2px 8px 2px 0">'+esc(m.name)+'</td>'+
+             '<td style="padding:2px 8px 2px 0"><code>'+esc(m.token)+'</code> <button class="btn mini" type="button" onclick="gCopy(\\''+esc(m.token)+'\\')">копировать</button> '+
+             '<button class="btn mini" type="button" title="ссылка-код с групповым токеном и именем" onclick="gCopy(\\''+esc(location.origin+'/#token='+j.group_token+'&name='+m.name)+'\\')">код</button></td>'+
+             '<td style="padding:2px 8px 2px 0;color:var(--muted)">'+esc(m.sandbox)+'</td>'+
+             '<td style="padding:2px 8px 2px 0"><label><input type="checkbox" '+(m.allow_pc?'checked':'')+' onchange="gPc(\\''+esc(m.name)+'\\',this.checked)"> разрешить</label></td>'+
+             '<td><button class="btn mini" type="button" onclick="gKick(\\''+esc(m.name)+'\\')">выгнать</button></td></tr>';
+        });
+        h+='</table>';
+        h+='<div style="margin:8px 0"><input id="gname" placeholder="имя участника (латиница)" style="'+IN+'"> '+
+           '<button class="btn mini primary" type="button" onclick="gAdd()">добавить участника</button></div>';
+      } else {
+        h+='<div style="color:var(--muted)">Ты в группе как <b>'+esc(me.name||'guest')+'</b>. Песочница: <code>'+esc(me.sandbox||'')+'</code>. Доступ к ПК: '+(me.allow_pc?'разрешён':'только песочница')+'.</div>';
+      }
+      h+='<div style="margin-top:14px"><b>Пул API-ключей</b> <span style="color:var(--muted)">(добровольно; использование пишется в журнал группы)</span>';
+      var ks=j.keys||[];
+      if(!ks.length) h+='<div style="color:var(--muted)">пусто</div>';
+      ks.forEach(function(k){
+        h+='<div class="field"><span class="val">'+esc(k.name)+' · '+esc(k.provider||'?')+' · <code>'+esc(k.masked)+'</code> · от '+esc(k.by)+' '+
+           '<button class="btn mini" type="button" onclick="gKeyDel(\\''+esc(k.id)+'\\')">удалить</button></span></div>';
+      });
+      h+='<div style="margin-top:8px"><input id="gkname" placeholder="название" style="'+IN+'"> <input id="gkprov" placeholder="провайдер" style="'+IN+'"> <input id="gkkey" placeholder="API-ключ" style="'+IN+'"> <button class="btn mini primary" type="button" onclick="gKeyAdd()">отдать в пул</button></div></div>';
+      body.innerHTML=h;
+    }).catch(function(e){ st.className='pill bad'; st.innerHTML='<i></i>ошибка'; body.textContent=String(e.message||e); });
+  }
+  window.gCreate=function(){ api('POST','/api/group',{name:'Группа'}).then(render).catch(function(e){toast2(e.message);}); };
+  window.gRotate=function(){ if(!confirm('Сменить групповой токен? Старый перестанет работать у всех.')) return;
+    api('POST','/api/group/rotate',{}).then(function(){toast2('токен сменён'); render();}).catch(function(e){toast2(e.message);}); };
+  window.gAdd=function(){ var el=document.getElementById('gname'); var n=el?el.value.trim():''; if(!n) return;
+    api('POST','/api/group/members',{name:n}).then(function(r){ toast2('добавлен '+r.name); render(); }).catch(function(e){toast2(e.message);}); };
+  window.gKick=function(n){ if(!confirm('Выгнать '+n+'? Групповой токен сменится у всех.')) return;
+    api('DELETE','/api/group/members/'+encodeURIComponent(n)).then(function(){toast2('выгнан'); render();}).catch(function(e){toast2(e.message);}); };
+  window.gPc=function(n,on){ api('POST','/api/group/members/'+encodeURIComponent(n)+'/pc',{allow:!!on}).then(function(){toast2(n+': '+ (on?'ПК разрешён':'только песочница'));}).catch(function(e){toast2(e.message);}); };
+  window.gKeyAdd=function(){ var g=function(id){var e=document.getElementById(id);return e?e.value.trim():'';};
+    var name=g('gkname'), prov=g('gkprov'), key=g('gkkey'); if(!key){toast2('нужен ключ');return;}
+    api('POST','/api/group/keys',{name:name,provider:prov,key:key}).then(function(){toast2('ключ в пуле'); render();}).catch(function(e){toast2(e.message);}); };
+  window.gKeyDel=function(id){ if(!confirm('Удалить ключ из пула?')) return;
+    api('DELETE','/api/group/keys/'+encodeURIComponent(id)).then(function(){toast2('удалён'); render();}).catch(function(e){toast2(e.message);}); };
+  render();
+})();
+"""
+
+
 @app.get("/local")
 async def local_info(request: Request, token: str | None = None, t: str | None = None):
     """Служебная страница владельца: все мосты, токены, QR. Только экземпляр assi и только по токену или с localhost."""
@@ -1863,6 +2232,12 @@ if (location.hash.indexOf('token=') >= 0) {
                     '<pre style="margin:8px 0 0;white-space:pre-wrap;font:12px/1.45 var(--mono);color:var(--muted);'
                     'max-height:320px;overflow:auto">' + escape(journal_tail or "пусто") + '</pre></div>')
 
+    group_html = ('<article class="card" id="groupcard" style="margin:22px 0 0">'
+                  '<div class="top"><span class="name">Группа</span>'
+                  '<span id="gstate" class="pill"><i></i>…</span></div>'
+                  '<div id="gbody" style="font:13px/1.6 var(--mono);margin-top:10px">загружаю…</div>'
+                  '</article>')
+
     lan = ""
     ips = lan_ips()
     for pref in ("192.168.", "10.", "172."):
@@ -1886,6 +2261,7 @@ if (location.hash.indexOf('token=') >= 0) {
 </header>
 <div class="grid">{''.join(cards)}</div>
 {journal_html}
+{group_html}
 <footer>
   <b>Приложение:</b> адрес — строка «адрес сервера», токен — кнопкой «копировать». {apk_note}<br>
   <b>Та же сеть без туннеля:</b> {f'http://{escape(lan)}:{BIND[1]} — если телефон в одном Wi-Fi с ноутом.' if lan else 'нет сетевого адреса.'}<br>
@@ -1897,6 +2273,7 @@ if (location.hash.indexOf('token=') >= 0) {
 <script>{HUB_JS}</script>
 <script>{HUB_UPD_JS}</script>
 <script>{HUB_SET_JS}</script>
+<script>{HUB_GROUP_JS}</script>
 <script>
 if (location.hash.indexOf('token=') >= 0) {{
   var _t = location.hash.slice(location.hash.indexOf('token=') + 6).split('&')[0];

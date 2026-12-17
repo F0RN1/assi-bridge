@@ -19,3 +19,7 @@ gate*.log
 tunnel.log
 shared*
 
+
+group.json
+group/
+reminders*.json

@@ -454,12 +454,14 @@
 
 <script>
 const $ = id => document.getElementById(id);
-function _urlToken() {
+function _urlParam(key) {
   const s = (location.hash || '') + '&' + (location.search || '');
-  const m = s.match(/[#?&]token=([^&]+)/);
+  const m = s.match(new RegExp('[#?&]' + key + '=([^&]+)'));
   return m ? decodeURIComponent(m[1]) : '';
 }
-let _urlTok = _urlToken();
+let _urlTok = _urlParam('token');
+const _urlName = _urlParam('name');
+if (_urlName) localStorage.setItem('assi_member', _urlName);
 let token = localStorage.getItem('token') || _urlTok || '';
 if (_urlTok) {
   localStorage.setItem('token', _urlTok);
@@ -470,7 +472,8 @@ let cookieOk = false;
 async function exchangeCookie() {
   if (!token) return false;
   try {
-    const r = await fetch('/api/auth', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }) });
+    const name = localStorage.getItem('assi_member') || '';
+    const r = await fetch('/api/auth', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token, name }) });
     cookieOk = r.ok;
   } catch (e) { cookieOk = false; }
   return cookieOk;
