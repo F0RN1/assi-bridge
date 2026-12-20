@@ -265,6 +265,24 @@
   /* гостевой экземпляр: кнопки доступа к компьютеру скрыты */
   body.guest #fs, body.guest #pw { display:none; }
   body.guest #srvrow { display:none !important; }
+
+  /* ----- ПК: окно чата как на телефоне, но шире ----- */
+  @media (min-width: 900px) {
+    body { padding-left: 280px; }
+    #menu { display:none; }
+    #veil { display:none !important; }
+    #drawer { width:280px; transform:none; box-shadow:none; background:#0a0c0f; }
+    #newchat, .sess { cursor:pointer; }
+    header, #log, .chips, footer { width:100%; max-width:960px; margin-left:auto; margin-right:auto; }
+    header { padding:12px 20px; background:transparent; backdrop-filter:none; }
+    #log { padding:20px 24px 10px; gap:12px; }
+    .msg { font-size:15.5px; max-width:min(78%,680px); }
+    footer { padding:12px 20px 16px; background:transparent; }
+    #toast { bottom:100px; }
+    #jump { right:calc(50% - 480px + 20px); bottom:96px; }
+    #files, #srv, #vault { position:fixed; inset:0 0 0 280px; z-index:60; }
+    .fhead, #flist, .vsearch, #vaultbody, #srvbody { max-width:960px; margin-left:auto; margin-right:auto; width:100%; }
+  }
 </style>
 </head>
 <body>
@@ -329,6 +347,14 @@
     <div class="row" data-act="clipset">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="3" width="8" height="4" rx="1.5"/><path d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h12a2 2 0 002-2V7a2 2 0 00-2-2h-2"/><path d="M12 11v6M9 14l3 3 3-3"/></svg>
       Телефон → буфер ПК
+    </div>
+    <div class="row" data-act="sharedget">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="3" width="8" height="4" rx="1.5"/><path d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h12a2 2 0 002-2V7a2 2 0 00-2-2h-2"/><path d="M9 12h6M9 16h4"/></svg>
+      Общий буфер → сюда
+    </div>
+    <div class="row" data-act="sharedset">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="3" width="8" height="4" rx="1.5"/><path d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h12a2 2 0 002-2V7a2 2 0 00-2-2h-2"/><path d="M12 11v6M9 14l3 3 3-3"/></svg>
+      Сюда → в общий буфер
     </div>
     <div class="row" data-act="screenshot">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8a2 2 0 012-2h2l1.5-2h5L16 6h2a2 2 0 012 2v9a2 2 0 01-2 2H6a2 2 0 01-2-2z"/><circle cx="12" cy="12.5" r="3.2"/></svg>
@@ -952,6 +978,11 @@ function openStream() {
       try { notify(); } catch (_) {}
       return;
     }
+    if (e.type === 'clipboard') {
+      const m = (e.data && e.data.message) || '';
+      if (m) toast('Общий буфер — ' + m.slice(0, 120), 6000);
+      return;
+    }
     if (e.type === 'bridge.error') {
       busy = false;
       const m = (e.data && e.data.message) || 'поток недоступен';
@@ -1488,6 +1519,44 @@ async function clipSet() {
   setStat('ждёт', false);
 }
 
+async function sharedGet() {
+  setStat('читаю общий буфер…', true);
+  try {
+    const r = await api('/api/shared-clip');
+    const txt = r.text || '';
+    if (!txt) { toast('Общий буфер пуст'); setStat('ждёт', false); return; }
+    let ok = false;
+    try { await navigator.clipboard.writeText(txt); ok = true; } catch (_) {}
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = txt; ta.style.position = 'fixed'; ta.style.top = '-1000px';
+        document.body.appendChild(ta); ta.select();
+        ok = document.execCommand('copy'); ta.remove();
+      } catch (_) {}
+    }
+    if (ok) toast('Общий буфер: ' + txt.slice(0, 80) + (txt.length > 80 ? '…' : '') + (r.by ? ' · ' + r.by : ''));
+    else prompt('Общий буфер:', txt);
+  } catch (e) { toast('Общий буфер недоступен'); }
+  setStat('ждёт', false);
+}
+
+async function sharedSet() {
+  let txt = null;
+  try { txt = await navigator.clipboard.readText(); } catch (_) {}
+  if (!txt) {
+    try { txt = await api('/api/clipboard').then(r => r.text || ''); } catch (_) {}
+  }
+  if (!txt) txt = prompt('Текст в общий буфер:');
+  if (txt === null || txt === '') return;
+  setStat('кладу в общий буфер…', true);
+  try {
+    await api('/api/shared-clip', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: txt }) });
+    toast('В общем буфере');
+  } catch (e) { toast('Не вышло: ' + String(e.message).slice(0, 80)); }
+  setStat('ждёт', false);
+}
+
 async function shotPc() {
   setStat('снимаю экран…', true);
   try {
@@ -1510,6 +1579,8 @@ $('sheet').onclick = async (e) => {
   if (act === 'srvinfo') { srvBox.classList.add('on'); srvRender(); return; }
   if (act === 'clipget') { clipGet(); return; }
   if (act === 'clipset') { clipSet(); return; }
+  if (act === 'sharedget') { sharedGet(); return; }
+  if (act === 'sharedset') { sharedSet(); return; }
   if (act === 'screenshot') { shotPc(); return; }
   if (act === 'vault') { vaultOpen(); return; }
   if (act === 'quicknote') { quickNote(); return; }
@@ -1539,7 +1610,7 @@ function applyPowerCaps(list) {
   const ok = new Set(Array.isArray(list) ? list : []);
   document.querySelectorAll('#sheet .row[data-act]').forEach(r => {
     const a = r.dataset.act;
-    const always = ['srvinfo', 'clipget', 'clipset', 'screenshot', 'vault', 'quicknote', 'remind'];
+    const always = ['srvinfo', 'clipget', 'clipset', 'sharedget', 'sharedset', 'screenshot', 'vault', 'quicknote', 'remind'];
     const native = (a === 'wake' && !!window.AssiNative) || always.includes(a);  // WOL шлёт приложение, состояние сервера есть всегда
     r.style.display = (ok.has(a) || native) ? '' : 'none';
   });

@@ -26,7 +26,7 @@ PUBLIC_URL = os.environ.get("ASSI_PUBLIC_URL", "https://assi.assi.pro")
 # Гостевые экземпляры (friend, slava) получают лишь чат: без проводника, питания и очереди файлов.
 OWNER = INSTANCE == "assi"
 MODEL = {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}
-APP_VERSION = "1.6.2"
+APP_VERSION = "1.6.3"
 STARTED = time.time()
 DEFAULT_AGENT = os.environ.get("ASSI_AGENT", "build")
 AGENT = DEFAULT_AGENT
@@ -1631,6 +1631,60 @@ async def clipboard_set(request: Request, token: str | None = Header(default=Non
     return {"ok": True, "len": len(text)}
 
 
+SHARED_CLIP_FILE = ROOT / ("sharedclip.json" if INSTANCE == "assi" else f"sharedclip-{INSTANCE}.json")
+_SHCL_LOCK = threading.Lock()
+
+
+def _shared_clip_load() -> dict:
+    try:
+        d = json.loads(SHARED_CLIP_FILE.read_text("utf-8-sig"))
+        if isinstance(d, dict):
+            return {"text": str(d.get("text") or ""), "by": str(d.get("by") or ""),
+                    "ts": int(d.get("ts") or 0)}
+    except Exception:
+        pass
+    return {"text": "", "by": "", "ts": 0}
+
+
+def _shared_clip_save(text: str, by: str) -> int:
+    ts = int(time.time())
+    with _SHCL_LOCK:
+        tmp = SHARED_CLIP_FILE.with_name(SHARED_CLIP_FILE.name + ".tmp")
+        tmp.write_text(json.dumps({"text": text, "by": by, "ts": ts}, ensure_ascii=False), "utf-8")
+        tmp.replace(SHARED_CLIP_FILE)
+    return ts
+
+
+@app.get("/api/shared-clip")
+async def shared_clip_get(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    """Общий буфер: один текст на всех (владелец и участники группы)."""
+    p = auth(request, token)
+    d = _shared_clip_load()
+    return {"ok": True, "text": d["text"], "by": d["by"], "ts": d["ts"],
+            "you": p.get("name") or "owner"}
+
+
+@app.post("/api/shared-clip")
+async def shared_clip_set(request: Request, token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    """Положить текст в общий буфер. На ПК владельца он же кладётся в системный буфер."""
+    p = auth(request, token)
+    body = await request.json()
+    text = str(body.get("text") or "")
+    if len(text) > 200_000:
+        raise HTTPException(413, "слишком большой текст")
+    by = p.get("name") or "owner"
+    ts = _shared_clip_save(text, by)
+    if OWNER:
+        try:
+            await asyncio.to_thread(
+                _run_ps, "[Console]::InputEncoding=[Text.Encoding]::UTF8; $t=[Console]::In.ReadToEnd(); Set-Clipboard -Value $t",
+                text, 15.0)
+        except Exception:
+            pass
+    push_bridge_event(f"{by}: {text[:1500]}", "clipboard")
+    return {"ok": True, "by": by, "ts": ts, "len": len(text)}
+
+
 SHOTS_DIR = LOGS / "shots"
 
 
@@ -2162,6 +2216,14 @@ HUB_UPD_JS = """
     }).catch(function(e){ out.textContent = 'ошибка: ' + e; b.disabled = false; });
   });
 })();
+(function(){
+  document.querySelectorAll('[data-pc]').forEach(function(b){
+    b.addEventListener('click', function(){
+      var u = b.getAttribute('data-pc');
+      if (u) window.open(u, 'assi_pc_window', 'width=1150,height=880,menubar=no,toolbar=no');
+    });
+  });
+})();
 """
 
 HUB_SET_JS = """
@@ -2512,6 +2574,7 @@ if (location.hash.indexOf('token=') >= 0) {
           <div class="acts">
             <button class="btn mini" data-reveal="tok-{name}" type="button">показать</button>
             <button class="btn mini" data-copy="{escape(code or tok)}" type="button">{COPY_ICON}скопировать код</button>
+            {f'<button class="btn mini" data-pc="{escape(code)}" type="button">окно чата на ПК</button>' if code else ''}
             {f'<a class="btn mini primary" href="{escape(link)}" target="_blank" rel="noopener">{OPEN_ICON}открыть чат</a>' if link else ''}
             {f'<button class="btn mini" data-qr="{qr_id}" type="button">QR</button>' if link else ''}
           </div>

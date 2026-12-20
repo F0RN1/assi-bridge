@@ -3,9 +3,10 @@
 #   .\assi.ps1 off      — остановить всё
 #   .\assi.ps1 toggle   — переключить (кнопка на рабочем столе)
 #   .\assi.ps1 status   — что сейчас запущено
+#   .\assi.ps1 chat     — открыть чат на ПК отдельным окном (как приложение)
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('on', 'off', 'toggle', 'status')]
+    [ValidateSet('on', 'off', 'toggle', 'status', 'chat')]
     [string]$Action = 'toggle'
 )
 
@@ -191,6 +192,25 @@ switch ($Action) {
         Start-All
     }
     'toggle' { if ((Get-Activity).Bridge) { Stop-All } else { Start-All } }
+    'chat' {
+        if (-not (Get-Activity).Bridge) { Start-All; Start-Sleep 2 }
+        $tok = ''
+        if ($stateObj -and $stateObj.token) { $tok = ConvertFrom-Dpapi ([string]$stateObj.token) }
+        $url = "http://127.0.0.1:$port/#token=$tok"
+        $brs = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'),
+            (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe'),
+            (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Google\Chrome\Application\chrome.exe')
+        )
+        $br = $brs | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+        if ($br) {
+            $args2 = @("--app=$url", '--window-size=1150,880', ('--user-data-dir=' + (Join-Path $root 'logs\pc-window')))
+            Start-Process -FilePath $br -ArgumentList $args2
+        } else {
+            Start-Process $url
+        }
+    }
     'status' {
         $a = Get-Activity
         Write-Host ("мост: {0} | туннель: {1} | трей: {2}" -f `
