@@ -104,8 +104,10 @@ if (-not $pyCmd) {
     Say "Python не найден — ставлю Python 3.12…"
     if (Get-Command winget -ErrorAction SilentlyContinue) {
         winget install -e --id Python.Python.3.12 --accept-source-agreements --accept-package-agreements
-    } else {
-        Say "winget нет — качаю установщик с python.org (27 МБ)…"
+        $pyCmd = Find-Python
+    }
+    if (-not $pyCmd) {
+        Say "winget не справился — качаю установщик с python.org (27 МБ)…"
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $pySetup = Join-Path $env:TEMP 'python-3.12.10-amd64.exe'
         try {
@@ -126,8 +128,8 @@ if (-not $pyCmd) {
             Start-Sleep -Seconds 2
         }
         Remove-Item $pySetup -Force -ErrorAction SilentlyContinue
+        $pyCmd = Find-Python
     }
-    $pyCmd = Find-Python
     if (-not $pyCmd) { Fail "Python не найден после установки. Перезапусти setup.ps1 (или поставь Python 3.12 с python.org)" }
 }
 if (-not (Test-Python-Healthy $pyCmd)) {
