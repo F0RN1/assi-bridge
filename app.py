@@ -26,7 +26,7 @@ PUBLIC_URL = os.environ.get("ASSI_PUBLIC_URL", "https://assi.assi.pro")
 # Гостевые экземпляры (friend, slava) получают лишь чат: без проводника, питания и очереди файлов.
 OWNER = INSTANCE == "assi"
 MODEL = {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.6.2"
 STARTED = time.time()
 DEFAULT_AGENT = os.environ.get("ASSI_AGENT", "build")
 AGENT = DEFAULT_AGENT
@@ -2333,6 +2333,131 @@ HUB_GROUP_JS = """
 """
 
 
+# --- Расход токенов (OpenCode) --------------------------------------------
+
+def _usage_num(v) -> int:
+    try:
+        return int(v or 0)
+    except Exception:
+        return 0
+
+
+async def _usage_stats(period: str = "today") -> dict:
+    """Статистика OpenCode за период: today | 7d | 30d | all."""
+    await ensure_server()
+    now = datetime.datetime.now()
+    if period == "all":
+        params = {"tools": "none"}
+    else:
+        days = {"today": 0, "7d": 7, "30d": 30}.get(period, 0)
+        start = (now.replace(hour=0, minute=0, second=0, microsecond=0) if days == 0
+                 else now - datetime.timedelta(days=days))
+        params = {"from": str(int(start.timestamp() * 1000)),
+                  "to": str(int(now.timestamp() * 1000)), "tools": "none"}
+    r = await api.get("/api/experimental/session/stats", params=params, timeout=20)
+    if r.status_code != 200:
+        raise RuntimeError(f"stats {r.status_code}")
+    d = r.json().get("data") or {}
+    tk = d.get("tokens") or {}
+    cache = tk.get("cache") or {}
+    inp, out, rea = _usage_num(tk.get("input")), _usage_num(tk.get("output")), _usage_num(tk.get("reasoning"))
+    cr, cw = _usage_num(cache.get("read")), _usage_num(cache.get("write"))
+    models = []
+    for m in (d.get("models") or [])[:8]:
+        mr = m.get("model") or {}
+        mt = m.get("tokens") or {}
+        mc = mt.get("cache") or {}
+        models.append({"providerID": mr.get("providerID"), "id": mr.get("id"),
+                       "variant": mr.get("variant"), "steps": _usage_num(m.get("steps")),
+                       "input": _usage_num(mt.get("input")), "output": _usage_num(mt.get("output")),
+                       "reasoning": _usage_num(mt.get("reasoning")),
+                       "cache_read": _usage_num(mc.get("read")), "cost": m.get("cost") or 0})
+    return {"period": period, "sessions": d.get("sessions", 0), "subagents": d.get("subagents", 0),
+            "prompts": d.get("prompts", 0), "steps": d.get("steps", 0),
+            "tokens": {"input": inp, "output": out, "reasoning": rea,
+                       "cache_read": cr, "cache_write": cw, "total": inp + out + rea + cw},
+            "cost": d.get("cost") or 0,
+            "activity": d.get("activity") or [], "models": models}
+
+
+@app.get("/api/usage")
+async def usage(request: Request, period: str = "today",
+                token: str | None = Header(default=None, alias="X-Bridge-Token")):
+    """Расход токенов OpenCode: today / 7d / 30d / all (+ лимиты, если OpenCode их отдаёт)."""
+    p = auth(request, token)
+    if period not in ("today", "7d", "30d", "all"):
+        raise HTTPException(400, "period: today|7d|30d|all")
+    try:
+        res = await _usage_stats(period)
+    except Exception as e:
+        raise HTTPException(502, f"usage: {e}")
+    limits = None
+    try:
+        r = await api.get("/api/experimental/usage/limits", timeout=6)
+        if r.status_code == 200:
+            limits = (r.json() or {}).get("data")
+    except Exception:
+        pass
+    res["ok"] = True
+    res["limits"] = limits
+    if not p.get("owner"):
+        res.pop("limits", None)
+        res.pop("models", None)
+        res.pop("activity", None)
+    return res
+
+
+HUB_USAGE_JS = """
+(function(){
+  var out = document.getElementById('useout');
+  if (!out) return;
+  var per = 'today';
+  function tok(){ var e = document.querySelector('[data-token]'); return e ? (e.getAttribute('data-token') || '') : ''; }
+  function fmt(n){ n = Number(n || 0);
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + ' млрд';
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + ' млн';
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + ' тыс';
+    return String(n); }
+  function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+  function render(j){
+    if (!j || !j.ok) { out.textContent = 'не удалось получить расход'; return; }
+    var t = j.tokens || {};
+    var label = {today:'сегодня', '7d':'7 дней', '30d':'30 дней', all:'всё время'}[j.period] || j.period;
+    var h = '<b>' + label + ':</b> вход ' + fmt(t.input) + ' · выход ' + fmt(t.output) +
+      ' · reasoning ' + fmt(t.reasoning) + ' · кэш ' + fmt(t.cache_read) +
+      '<br>шагов ' + (j.steps || 0) + ' · промптов ' + (j.prompts || 0) +
+      ' · сессий ' + (j.sessions || 0) + ' · субагентов ' + (j.subagents || 0) +
+      ' · стоимость ' + (j.cost ? ('$' + j.cost) : '0 (бесплатные)');
+    if (j.limits && j.limits.go) {
+      var g = j.limits.go;
+      function m(x){ return x ? (Math.round(x.percent) + '%' + (x.limited ? ' (лимит)' : '')) : '?'; }
+      h += '<br><b>лимиты OpenCode Go:</b> скользящий ' + m(g.rolling) + ' · недельный ' + m(g.weekly) + ' · месячный ' + m(g.monthly);
+    } else {
+      h += '<br><span style="color:var(--muted)">лимиты бесплатных моделей OpenCode через API не отдаются — ориентир: шаги/промпты/токены выше; при исчерпании придёт ошибка refusal.</span>';
+    }
+    if (j.models && j.models.length) {
+      h += '<br><b>по моделям:</b><br>' + j.models.map(function(m){
+        return '· ' + esc((m.providerID || '?') + '/' + (m.id || '?')) + (m.variant ? (' [' + esc(m.variant) + ']') : '') +
+          ' — шагов ' + (m.steps || 0) + ', вход ' + fmt(m.input) + ', выход ' + fmt(m.output) + ', reasoning ' + fmt(m.reasoning);
+      }).join('<br>');
+    }
+    out.innerHTML = h;
+  }
+  function load(){
+    out.textContent = 'считаю…';
+    fetch('/api/usage?period=' + encodeURIComponent(per), { headers: { 'X-Bridge-Token': tok() } })
+      .then(function(r){ return r.json(); })
+      .then(render)
+      .catch(function(e){ out.textContent = 'ошибка: ' + e; });
+  }
+  document.querySelectorAll('[data-use]').forEach(function(b){
+    b.addEventListener('click', function(){ per = b.getAttribute('data-use') || 'today'; load(); });
+  });
+  load();
+})();
+"""
+
+
 @app.get("/local")
 async def local_info(request: Request, token: str | None = None, t: str | None = None):
     """Служебная страница владельца: все мосты, токены, QR. Только экземпляр assi и только по токену или с localhost."""
@@ -2418,6 +2543,15 @@ if (location.hash.indexOf('token=') >= 0) {
                   '<div id="gbody" style="font:13px/1.6 var(--mono);margin-top:10px">загружаю…</div>'
                   '</article>')
 
+    usage_html = ('<article class="card" id="usagecard" style="margin:22px 0 0">'
+                  '<div class="top"><span class="name">Токены</span><span class="pill"><i></i>OpenCode</span></div>'
+                  '<div style="margin-top:10px">'
+                  '<button class="btn mini" data-use="today" type="button">сегодня</button> '
+                  '<button class="btn mini" data-use="7d" type="button">7 дней</button> '
+                  '<button class="btn mini" data-use="30d" type="button">30 дней</button> '
+                  '<button class="btn mini" data-use="all" type="button">всё</button></div>'
+                  '<div id="useout" style="font:13px/1.6 var(--mono);margin-top:10px">загружаю…</div></article>')
+
     lan = ""
     ips = lan_ips()
     for pref in ("192.168.", "10.", "172."):
@@ -2442,6 +2576,7 @@ if (location.hash.indexOf('token=') >= 0) {
 <div class="grid">{''.join(cards)}</div>
 {journal_html}
 {group_html}
+{usage_html}
 <footer>
   <b>Приложение:</b> адрес — строка «адрес сервера», токен — кнопкой «копировать». {apk_note}<br>
   <b>Та же сеть без туннеля:</b> {f'http://{escape(lan)}:{BIND[1]} — если телефон в одном Wi-Fi с ноутом.' if lan else 'нет сетевого адреса.'}<br>
@@ -2454,6 +2589,7 @@ if (location.hash.indexOf('token=') >= 0) {
 <script>{HUB_UPD_JS}</script>
 <script>{HUB_SET_JS}</script>
 <script>{HUB_GROUP_JS}</script>
+<script>{HUB_USAGE_JS}</script>
 <script>
 if (location.hash.indexOf('token=') >= 0) {{
   var _t = location.hash.slice(location.hash.indexOf('token=') + 6).split('&')[0];
